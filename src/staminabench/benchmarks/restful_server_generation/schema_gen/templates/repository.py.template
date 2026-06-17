@@ -1,0 +1,137 @@
+from typing import Dict, List, Optional, TypeVar, Generic
+from dataclasses import dataclass, field
+import uuid
+
+T = TypeVar("T")
+
+@dataclass
+class MemoryRepo(Generic[T]):
+    items: Dict[str, T] = field(default_factory=dict)
+    
+    def list(self) -> List[T]:
+        return list(self.items.values())
+    
+    def get(self, id_: str) -> Optional[T]:
+        return self.items.get(id_)
+    
+    def create(self, obj: T) -> T:
+        if hasattr(obj, 'id') and not obj.id:
+            obj.id = str(uuid.uuid4())
+        self.items[obj.id] = obj
+        return obj
+    
+    def update(self, id_: str, obj: T) -> T:
+        self.items[id_] = obj
+        return obj
+    
+    def delete(self, id_: str) -> None:
+        self.items.pop(id_, None)
+    
+    def clear(self) -> None:
+        """Clear all items from repository"""
+        self.items.clear()
+
+# Global repositories
+repos = {}
+
+# Reference integrity support
+@dataclass
+class ReferenceMetadata:
+    """Metadata about entity references for integrity checks"""
+    source_entity: str      # Entity that has the reference field
+    source_field: str       # Field name that references another entity
+    target_entity: str      # Entity being referenced
+    is_list: bool           # True for List[Entity] references
+    on_delete: str          # "set_null", "cascade", or "restrict"
+    nullable: bool          # Whether the reference can be null
+
+# Global reference metadata - initialized by main.py
+reference_metadata: List[ReferenceMetadata] = []
+
+def validate_reference(entity_name: str, ref_id: Optional[str]) -> bool:
+    """Check if a reference ID exists in the target entity's repository"""
+    if not ref_id:
+        return True  # Null is valid for nullable references
+    return repos[entity_name].get(ref_id) is not None
+
+def find_references_to(entity_name: str, entity_id: str) -> List[tuple]:
+    """Find all entities that reference this entity
+
+    Returns:
+        List of (referencing_entity, referencing_field, ref_id, is_list, metadata)
+    """
+    references = []
+    for ref_meta in reference_metadata:
+        if ref_meta.target_entity == entity_name:
+            # Search through all items in source entity
+            for item in repos[ref_meta.source_entity].list():
+                field_value = getattr(item, ref_meta.source_field, None)
+                if ref_meta.is_list:
+                    if field_value and entity_id in field_value:
+                        references.append((
+                            ref_meta.source_entity,
+                            ref_meta.source_field,
+                            item.id,
+                            True,
+                            ref_meta
+                        ))
+                else:
+                    if field_value == entity_id:
+                        references.append((
+                            ref_meta.source_entity,
+                            ref_meta.source_field,
+                            item.id,
+                            False,
+                            ref_meta
+                        ))
+    return references
+
+def handle_deletion_integrity(entity_name: str, entity_id: str, visited: Optional[set] = None):
+    """Handle reference integrity before deletion
+
+    Args:
+        entity_name: Name of the entity being deleted
+        entity_id: ID of the entity being deleted
+        visited: Set of already visited (entity_name, entity_id) to prevent cycles
+
+    Raises:
+        Exception: If deletion is restricted due to references
+    """
+    if visited is None:
+        visited = set()
+
+    # Prevent infinite loops in circular references
+    key = (entity_name, entity_id)
+    if key in visited:
+        return
+    visited.add(key)
+
+    references = find_references_to(entity_name, entity_id)
+
+    for ref_entity, ref_field, ref_id, is_list, meta in references:
+        # Handle list references first - always update the list, never block
+        if is_list:
+            # Remove from list (for list references, always remove)
+            item = repos[ref_entity].get(ref_id)
+            if item:
+                current_list = getattr(item, ref_field, [])
+                if current_list:
+                    new_list = [x for x in current_list if x != entity_id]
+                    setattr(item, ref_field, new_list)
+                    repos[ref_entity].update(ref_id, item)
+
+        elif meta.on_delete == "restrict" and not meta.nullable:
+            # Cannot delete - entity is referenced
+            raise Exception(f"Cannot delete: referenced by {ref_entity}({ref_id}).{ref_field}")
+
+        elif meta.on_delete == "set_null" or (meta.on_delete == "restrict" and meta.nullable):
+            # Set reference to null
+            item = repos[ref_entity].get(ref_id)
+            if item:
+                setattr(item, ref_field, None)
+                repos[ref_entity].update(ref_id, item)
+
+        elif meta.on_delete == "cascade":
+            # Recursively delete referencing entity
+            handle_deletion_integrity(ref_entity, ref_id, visited)
+            repos[ref_entity].delete(ref_id)

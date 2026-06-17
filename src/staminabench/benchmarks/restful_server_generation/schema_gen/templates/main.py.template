@@ -1,0 +1,23 @@
+from datetime import datetime as _dt
+from fastapi import FastAPI, HTTPException
+from typing import List
+from .models import *
+from .repository import repos, MemoryRepo, ReferenceMetadata, reference_metadata, validate_reference, handle_deletion_integrity
+
+app = FastAPI(title="{project_name}")
+
+# Initialize repositories
+{repo_init}
+{ref_metadata_init}
+
+@app.post("/reset")
+def reset_database():
+    """Reset all data - for testing purposes"""
+    for repo in repos.values():
+        repo.clear()
+    # Note: reference_metadata is not cleared as it's structural metadata, not data
+    return {{"message": "success"}}
+
+{crud_endpoints}
+
+{operation_endpoints}

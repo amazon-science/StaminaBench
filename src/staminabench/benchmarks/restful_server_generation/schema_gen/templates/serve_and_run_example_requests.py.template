@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+import uvicorn
+import requests
+import time
+import threading
+import socket
+from app.main import app
+
+def find_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('', 0))
+        return s.getsockname()[1]
+
+def run_server(port):
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+
+def run_example_requests(port):
+    time.sleep(2)  # Wait for server to start
+    
+    base_url = f"http://127.0.0.1:{{port}}"
+    
+{example_requests}
+
+if __name__ == "__main__":
+    port = find_free_port()
+    print(f"Using port {{port}}")
+    
+    server_thread = threading.Thread(target=run_server, args=(port,), daemon=True)
+    server_thread.start()
+    
+    try:
+        run_example_requests(port)
+    except KeyboardInterrupt:
+        pass

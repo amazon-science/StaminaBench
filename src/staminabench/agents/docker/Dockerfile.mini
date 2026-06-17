@@ -1,0 +1,40 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV AWS_REGION=us-east-1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    MSWEA_CONFIGURED=true \
+    UV_TOOL_DIR=/opt/uv/tools \
+    UV_TOOL_BIN_DIR=/usr/local/bin
+
+RUN apt-get update && apt-get install -y \
+    curl wget git ca-certificates unzip bash procps \
+    python3 python3-pip python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -s /bin/bash agentuser
+
+# uv system-wide
+ADD https://astral.sh/uv/install.sh /uv-installer.sh
+RUN UV_INSTALL_DIR=/usr/local/bin sh /uv-installer.sh && rm /uv-installer.sh
+
+# Install mini-swe-agent into /opt with bin shims in /usr/local/bin so
+# any UID (including the unprivileged runtime user) can execute it.
+RUN mkdir -p /opt/uv/tools && chmod -R 755 /opt/uv && \
+    uv tool install mini-swe-agent --python 3.12 --with boto3 && \
+    chmod -R a+rX /opt/uv
+
+# Node.js (some downstream tooling expects it on PATH)
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# litellm on system python for any in-container proxy usage
+RUN rm -f /usr/lib/python*/EXTERNALLY-MANAGED && \
+    pip3 install --no-cache-dir litellm
+
+RUN mkdir -p /workspace && chmod 777 /workspace
+
+USER agentuser
+WORKDIR /workspace
+CMD ["/bin/bash"]
