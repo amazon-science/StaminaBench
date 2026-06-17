@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+import argparse
+import uvicorn
+import random
+import string
+import threading
+import time
+
+def random_id():
+    return ''.join(random.choices(string.ascii_lowercase, k=8))
+
+def prefill_data():
+    """Populate repositories with random data"""
+    from app.main import repos
+    import importlib
+    models_module = importlib.import_module('app.models')
+    
+    entities = {entities}
+    
+    for entity_name in entities:
+        entity_class = getattr(models_module, entity_name)
+        for i in range(10):
+            # Create entity with all required fields
+            entity_data = {{"id": f"{{entity_name.lower()}}_{{random_id()}}"}}
+            
+            # Get model fields and provide values for all required ones
+            model_fields = entity_class.model_fields
+            for field_name, field_info in model_fields.items():
+                if field_name == "id":
+                    continue
+                    
+                # Get field type from annotation
+                field_type = str(field_info.annotation)
+                
+                # Check List types first (before str check)
+                if "List" in field_type or "list" in field_type:
+                    # Always initialize relationship lists as empty
+                    entity_data[field_name] = []
+                elif "Optional" in field_type or "Union" in field_type:
+                    # For optional/nullable fields, set to None
+                    entity_data[field_name] = None
+                elif "str" in field_type:
+                    entity_data[field_name] = f"Sample {{field_name}}"
+                elif "int" in field_type:
+                    entity_data[field_name] = random.randint(1, 100)
+                elif "float" in field_type:
+                    entity_data[field_name] = round(random.uniform(1.0, 100.0), 2)
+                elif "bool" in field_type:
+                    entity_data[field_name] = random.choice([True, False])
+                else:
+                    # For other types, try None or skip
+                    if not field_info.is_required():
+                        entity_data[field_name] = None
+            
+            try:
+                entity = entity_class(**entity_data)
+                repos[entity_name].create(entity)
+            except Exception as e:
+                print(f"Warning: Could not create {{entity_name}}: {{e}}")
+    
+    total_entities = sum(len(repos[e].items) for e in repos)
+    print(f"Prefilled database with {{total_entities}} total entities")
+
+def delayed_prefill():
+    """Prefill data after a short delay to ensure app is ready"""
+    time.sleep(1)
+    prefill_data()
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Start {project_name} API server")
+    parser.add_argument("--port", type=int, default=8000, help="Port to run the server on (default: 8000)")
+    parser.add_argument("--prefill_random_data", action="store_true", help="Populate database with random data")
+    args = parser.parse_args()
+    
+    print(f"Starting {project_name} API server...")
+    print(f"API will be available at: http://127.0.0.1:{{args.port}}")
+    print(f"Interactive docs at: http://127.0.0.1:{{args.port}}/docs")
+    
+    if args.prefill_random_data:
+        # Start prefill in background after server starts
+        threading.Thread(target=delayed_prefill, daemon=True).start()
+    
+    uvicorn.run("app.main:app", host="127.0.0.1", port=args.port, reload=False)

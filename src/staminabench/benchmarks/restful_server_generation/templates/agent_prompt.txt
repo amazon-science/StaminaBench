@@ -1,0 +1,85 @@
+You are tasked with implementing a REST API server based on the specification in `specification.md`.
+
+Requirements:
+1. Implement a REST API server that matches the specification
+2. All entities must support CRUD operations (Create, Read, Update, Delete)
+3. All operations/analytics endpoints must work correctly
+4. You MUST create a script called `run_server.sh` that starts the server
+5. The script must accept a port number as the first argument
+6. You can use ANY programming language and ANY web framework
+7. You can test your implementation during development
+
+Required Script:
+Create a file called `run_server.sh` that:
+- Takes a port number as the first argument (e.g., `bash run_server.sh 8001`)
+- Starts your REST API server on that port
+- The server should listen on 0.0.0.0 (all interfaces)
+
+Example run_server.sh:
+```bash
+#!/bin/bash
+PORT=$1
+# Your command to start the server, e.g.:
+# python <your code>.py --port $PORT
+# node <your code>.js $PORT
+# go run <your code>.go -port $PORT
+# etc.
+```
+
+Expected CRUD Endpoints for each entity ({entity} denotes entity name):
+- POST /{entity} - Create a new entity
+- GET /{entity} - List all entities
+- GET /{entity}/{id} - Get a specific entity by ID
+- PATCH /{entity}/{id} - Update a specific entity (partial update)
+- DELETE /{entity}/{id} - Delete a specific entity
+
+Required Testing Endpoint:
+- POST /reset - Reset the database to empty state
+  * Must clear all entities from all collections
+  * Return: {"status": "reset"} with status code 200 or 204
+  * This endpoint is REQUIRED for the automated test suite
+
+Testing:
+- You can run the server and make test requests during development
+- The final evaluation will run automated tests against your server
+
+Constraints:
+- Do not modify specification.md
+- Server must be stateless (can use in-memory storage)
+- datetime fields store values as strings in YYYY-MM-DD hh:mm:ss format
+  (e.g., "2024-03-15 14:30:00"). Validate format and calendar correctness on input.
+- Must handle all CRUD operations correctly
+- Must implement all analytics operations from the spec.
+- Must implement all action endpoints from the spec, if any. Actions are
+  POST endpoints at /{entity}/{id}/{action_name} that transition an enum
+  field between allowed values. Return 404 if entity not found, 400 if the
+  current state doesn't allow the action, and 409 if guard conditions are
+  not met. On success, update the field and return the updated entity.
+- Analytics operations should return a JSON object `{"result": <value>}`.
+  When result is impossible to compute (like a min of an empty list), return
+  `{"result": null}`. Sum of an empty list is expected to be `{"result": 0}`.
+- When an entity or field is renamed, any operations endpoints should be updated. E.g.,
+  `/analytics/user/age/max` endpoint should become
+  `/analytics/userprofile/age_cache/max` if User was
+  renamed to UserProfile and `age` was renamed to `age_cache`.
+- When an entity is renamed, do not rename other entities' fields that refer to
+  the renamed entity;
+- Handle errors appropriately (404 for not found, etc.)
+- Required values must be specified when passed to POST. They can be null if
+  they are nullable, otherwise they cannot be. If a field is non-required and non-nullable, it
+  can be omitted, but when not omitted it cannot be null. If these
+  requirements do not hold in the passed data, return approriate failure status codes;
+- When adding or modifying data, handle the missing required values, values of
+  incorrect type (e.g. an integer cannot be passed where a string is expected),
+  values out of range, references to non-existent objects, etc correctly by returning proper error codes.
+- Deleting an object from the database should also update any objects which have a reference or
+  reference list referring to the deleted object, with references set to null,
+  and reference lists updated by removing the non-existent reference; 
+- Deleting an entity should delete fields of other entities referring to such entity;
+- Return proper HTTP status codes, including 404 for deleted entities and operations;
+- Do not add underscores in any endpoints if the entity or field name
+  specified doesn't have underscores.
+- When killing processes with pkill, use exact PID instead of regexes whenever possible.
+
+When you are done, ensure the server starts successfully with:
+bash run_server.sh <port>

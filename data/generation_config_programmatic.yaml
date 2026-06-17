@@ -1,0 +1,21 @@
+benchmark: RESTFUL_SERVER_GEN_ITERATIVE
+validate_only: false
+base_port: 19700
+restful_server_gen_iterative:
+  n_scenarios: 20
+  n_turns: 100
+  num_changes_per_turn: 5
+  attempt_limit: 10
+  enable_feedback: true
+  test_fail_feedback_type: DETAILED
+  base_seed: 0
+  ignore_failure: false
+  pass_spec_every_turn: false
+  execute_episodes: null
+  num_entities_initial: 2
+  num_operations_initial: 2
+  num_links_initial: 1
+  language: python
+  database: ANY
+  use_llm_sampler: false
+  llm_sampler_model_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
