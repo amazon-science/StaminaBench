@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import yaml
 import sys
 from typing import Dict, Any, Union
 from pathlib import Path
@@ -108,8 +107,8 @@ def describe_operation_scope(scope: str) -> str:
     return scope
 
 
-def describe_operation_expr(expr: str, scope: str) -> str:
-    """Convert operation expression to natural language"""
+def describe_operation_expr(expr: str) -> str:
+    """Convert operation expression to natural language."""
     if expr == "count($)":
         return "and counts them"
     elif expr.startswith("avg(map($, ."):
@@ -124,12 +123,6 @@ def describe_operation_expr(expr: str, scope: str) -> str:
     elif expr.startswith("min(map($, ."):
         field = expr.split(".")[1].split(")")[0]
         return f"and finds the minimum {field}"
-    elif "avg(map($." in expr:
-        # Handle entity-specific operations like avg(map($.cats, .age))
-        parts = expr.split("$.")[1].split(",")
-        relation = parts[0]
-        field = parts[1].split(".")[1].split(")")[0]
-        return f"goes over all {relation} belonging to the entity, and calculates their average {field}. Returns 0 if no {relation} exist"
     return f"performs: {expr}"
 
 
@@ -205,12 +198,12 @@ def describe_schema(schema: Union[str, dict, "IR"], output: Union[str, Path, Non
     """
     from staminabench.benchmarks.restful_server_generation.schema_gen.ir.model import IR
     from staminabench.benchmarks.restful_server_generation.schema_gen.schemagen.yaml_export import ir_to_yaml_dict
+    from staminabench.benchmarks.restful_server_generation.schema_gen.schemagen.yaml_load import load_schema_yaml
 
     # Convert schema to dictionary
     if isinstance(schema, str):
         # Load from file
-        with open(schema, "r") as f:
-            schema_data = yaml.safe_load(f)
+        schema_data = load_schema_yaml(schema)
     elif isinstance(schema, IR):
         # Convert IR to dict
         schema_data = ir_to_yaml_dict(schema)
@@ -298,9 +291,7 @@ def generate_description(schema_data: Dict[str, Any]) -> str:
             description.append(f"`GET {path}` endpoint")
 
             scope_desc = describe_operation_scope(endpoint.get("scope", ""))
-            expr_desc = describe_operation_expr(
-                endpoint.get("expr", ""), endpoint.get("scope", "")
-            )
+            expr_desc = describe_operation_expr(endpoint.get("expr", ""))
 
             description.append(f"{scope_desc} {expr_desc}.\n")
 
@@ -363,10 +354,27 @@ def generate_description(schema_data: Dict[str, Any]) -> str:
 
             description.append(f"On success, {', '.join(effect_parts)}.")
 
+            entity_fields = schema_data.get("entities", {}).get(entity, {}).get("fields", {})
+            has_bounded_numeric_effect = False
+            for eff in effects:
+                if eff.get("type") not in ("set_field", "increment_field"):
+                    continue
+                fld = entity_fields.get(eff.get("field_name"), {})
+                if fld.get("type") in ("int", "float") and (
+                    fld.get("minimum") is not None or fld.get("maximum") is not None
+                ):
+                    has_bounded_numeric_effect = True
+                    break
+
             # Error responses
             description.append(f"Returns 400 if {status_field} is not one of: {from_str}.")
             if conditions:
                 description.append("Returns 409 if any condition is not met.")
+            if has_bounded_numeric_effect:
+                description.append(
+                    "Returns 409 if applying an effect would push a field outside its "
+                    "allowed range (minimum/maximum); in that case the action makes no changes."
+                )
             description.append("")
 
     # Validation requirements section

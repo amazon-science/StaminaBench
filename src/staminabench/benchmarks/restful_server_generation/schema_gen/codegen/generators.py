@@ -1,10 +1,10 @@
 from pathlib import Path
 from ..ir.model import *
 from ..ir.action_model import (
-    ActionDef, condition_to_python_expr, effect_to_python_update,
+    ActionDef, condition_to_python_expr,
     cross_entity_effect_check_python, cross_entity_effect_apply_python,
-    CrossEntityEffect, ForEachEffect,
-    effect_bounds_check_python, field_value_bounds_check_python,
+    group_cross_entity_effects, CrossEntityEffect, ForEachEffect,
+    field_value_bounds_check_python, _int_coerce_arith,
     compose_same_field_value_expr, SetField, IncrementField, ArithExpr,
 )
 
@@ -363,29 +363,28 @@ def {func_name}():
         # field accumulate (no lost increment) and are bounds-checked once on the final
         # value. Order is preserved so the update reflects the effect sequence.
         same_field_effects = {}  # field_name -> list of SimpleEffect (in order)
-        for idx, effect in enumerate(action.effects):
-            if isinstance(effect, (CrossEntityEffect, ForEachEffect)):
-                check_code += cross_entity_effect_check_python(
-                    effect, ir.entities, idx, var="item"
-                )
-                apply_code += cross_entity_effect_apply_python(effect, idx, var="item")
-            else:
+        for effect in action.effects:
+            if not isinstance(effect, (CrossEntityEffect, ForEachEffect)):
                 same_field_effects.setdefault(effect.field_name, []).append(effect)
+
+        # Cross-entity and for-each effects on the same target field compose into one value.
+        # Phase 1 then checks exactly what phase 2 writes.
+        for idx, group_effects in enumerate(group_cross_entity_effects(action.effects).values()):
+            check_code += cross_entity_effect_check_python(
+                group_effects, ir.entities, idx, var="item"
+            )
+            apply_code += cross_entity_effect_apply_python(group_effects, idx, var="item")
 
         for field_name, effects in same_field_effects.items():
             field_def = entity_def.fields.get(field_name)
+            # The composed value is bounds-checked once before any write. An arith result
+            # for an int field is truncated with int() to match the tests.
+            has_arith = any(isinstance(e, SetField) and isinstance(e.value, ArithExpr) for e in effects)
             value_expr = compose_same_field_value_expr(effects, field_name, var="item")
-            if len(effects) == 1:
-                # Common case: keep the existing single-effect codegen for clarity.
-                check_code += effect_bounds_check_python(effects[0], field_def, var="item") if field_def is not None else ""
-                update_entries.append(effect_to_python_update(effects[0], var="item"))
-                continue
-            # Multiple effects on one field: bind the composed value, check it once
-            # (unless an ArithExpr is involved — those aren't bounds-guarded).
+            value_expr = _int_coerce_arith(value_expr, field_def, has_arith)
             val_var = f"_val_{field_name}"
             check_code += f"    {val_var} = {value_expr}\n"
-            has_arith = any(isinstance(e, SetField) and isinstance(e.value, ArithExpr) for e in effects)
-            if field_def is not None and not has_arith:
+            if field_def is not None:
                 check_code += field_value_bounds_check_python(val_var, field_def, field_name)
             update_entries.append(f'"{field_name}": {val_var}')
         update_dict_str = ", ".join(update_entries)

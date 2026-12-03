@@ -129,7 +129,49 @@ class AnyAll:
 Condition = Union[Comparison, IsNull, IsNotNull, And, AnyAll]
 
 
-def conditions_satisfiable(conditions: tuple, field_types: Optional[dict] = None) -> bool:
+def _aggregate_key(agg: "Aggregate") -> str:
+    """Return the bounds-tracking key for an aggregate, distinct from any scalar field path."""
+    return f"{agg.func}(this.{agg.list_field}.{agg.value_field})"
+
+
+def _apply_comparison_bound(b: dict, op: "CompOp", val) -> bool:
+    """Fold one comparison against a literal into a field's accumulated bounds.
+
+    `b` is a bounds dict from `conditions_satisfiable._ensure`. The result is False when
+    the comparison conflicts with an earlier EQ value.
+    """
+    match op:
+        case CompOp.GT:
+            if b["lower"] is None or val > b["lower"] or (val == b["lower"] and b["lower_inclusive"]):
+                b["lower"] = val
+                b["lower_inclusive"] = False
+        case CompOp.GTE:
+            if b["lower"] is None or val > b["lower"]:
+                b["lower"] = val
+                b["lower_inclusive"] = True
+        case CompOp.LT:
+            if b["upper"] is None or val < b["upper"] or (val == b["upper"] and b["upper_inclusive"]):
+                b["upper"] = val
+                b["upper_inclusive"] = False
+        case CompOp.LTE:
+            if b["upper"] is None or val < b["upper"]:
+                b["upper"] = val
+                b["upper_inclusive"] = True
+        case CompOp.EQ:
+            if b["eq"] is not None and b["eq"] != val:
+                return False
+            b["eq"] = val
+        case CompOp.NEQ:
+            b["neq"].add(val)
+    return True
+
+
+def conditions_satisfiable(
+    conditions: tuple,
+    field_types: Optional[dict] = None,
+    field_constraints: Optional[dict] = None,
+    anyall_field_constraints: Optional[dict] = None,
+) -> bool:
     """Check if a set of conditions can be simultaneously satisfied.
 
     Detects contradictions like field < 26 AND field > 56 on the same field.
@@ -141,15 +183,59 @@ def conditions_satisfiable(conditions: tuple, field_types: Optional[dict] = None
     unsatisfiable (e.g. n > 5 AND n < 6: no integer lies in (5, 6) even though the
     real interval is non-empty). Without it, integer-window emptiness can't be seen
     and the happy-path seeder would land on a value that fails its own guard.
+
+    `field_constraints` optionally maps a field path ("this.n") to its declared
+    (minimum, maximum). Either bound may be None.
     """
-    field_types = field_types or {}
+    # The copy keeps the caller's dict free of the count-aggregate keys added below.
+    field_types = dict(field_types or {})
+    field_constraints = field_constraints or {}
+    anyall_field_constraints = anyall_field_constraints or {}
     # Collect numeric bounds per field
     field_bounds: dict[str, dict] = {}  # field_path -> {lower, upper, eq_values, neq_values}
+
+    def _ensure(field_key):
+        if field_key not in field_bounds:
+            field_bounds[field_key] = {
+                "lower": None, "lower_inclusive": True,
+                "upper": None, "upper_inclusive": True,
+                "eq": None, "neq": set(),
+            }
+        return field_bounds[field_key]
+
+    for field_key, (fmin, fmax) in field_constraints.items():
+        if fmin is None and fmax is None:
+            continue
+        b = _ensure(field_key)
+        if fmin is not None:
+            b["lower"] = fmin
+            b["lower_inclusive"] = True
+        if fmax is not None:
+            b["upper"] = fmax
+            b["upper_inclusive"] = True
 
     # Also collect AnyAll("all") sub-condition bounds by (list_field, sub_field)
     anyall_sub_bounds: dict[tuple, dict] = {}
 
-    for cond in conditions:
+    for key, (fmin, fmax) in anyall_field_constraints.items():
+        if fmin is None and fmax is None:
+            continue
+        anyall_sub_bounds[key] = {
+            "lower": fmin if fmin is not None else float("-inf"), "lower_inclusive": True,
+            "upper": fmax if fmax is not None else float("inf"), "upper_inclusive": True,
+        }
+
+    # And conditions are flattened so a Comparison nested inside an And is still checked.
+    def _flatten(conds):
+        flat = []
+        for c in conds:
+            if isinstance(c, And):
+                flat.extend(_flatten(c.conditions))
+            else:
+                flat.append(c)
+        return flat
+
+    for cond in _flatten(conditions):
         # Check AnyAll("all") sub-conditions for conflicting bounds
         if isinstance(cond, AnyAll) and cond.quantifier == "all":
             sub = cond.sub_condition
@@ -186,7 +272,25 @@ def conditions_satisfiable(conditions: tuple, field_types: Optional[dict] = None
 
         if not isinstance(cond, Comparison):
             continue
-        if not isinstance(cond.left, FieldRef) or not isinstance(cond.right, Literal):
+        if not isinstance(cond.right, Literal):
+            continue
+        if isinstance(cond.left, Aggregate):
+            # Two guards on one aggregate can contradict each other like two guards on one
+            # field, e.g. count(x) < 1 AND count(x) >= 2.
+            if not isinstance(cond.right.value, (int, float)):
+                continue
+            agg_key = _aggregate_key(cond.left)
+            b = _ensure(agg_key)
+            if cond.left.func == "count":
+                # A list length is a non-negative integer.
+                field_types[agg_key] = "int"
+                if b["lower"] is None:
+                    b["lower"] = 0
+                    b["lower_inclusive"] = True
+            if not _apply_comparison_bound(b, cond.op, cond.right.value):
+                return False
+            continue
+        if not isinstance(cond.left, FieldRef):
             continue
         # Numeric and datetime literals are both totally ordered: canonical
         # datetime strings ("YYYY-MM-DD hh:mm:ss") sort lexicographically the same
@@ -198,42 +302,12 @@ def conditions_satisfiable(conditions: tuple, field_types: Optional[dict] = None
         field_key = ".".join(cond.left.path)
         val = cond.right.value
 
-        if field_key not in field_bounds:
-            # None sentinels mean "unbounded" — type-agnostic, so the same logic
-            # works for numeric and datetime-string literals. A field carries only
-            # one literal type across its conditions, so comparisons never mix types.
-            field_bounds[field_key] = {
-                "lower": None, "lower_inclusive": True,
-                "upper": None, "upper_inclusive": True,
-                "eq": None,
-                "neq": set(),
-            }
-        b = field_bounds[field_key]
+        # None sentinels mean "unbounded" for numeric and datetime-string literals alike.
+        # A field never mixes literal types across its conditions.
+        b = _ensure(field_key)
 
-        match cond.op:
-            case CompOp.GT:
-                if b["lower"] is None or val > b["lower"] or (val == b["lower"] and b["lower_inclusive"]):
-                    b["lower"] = val
-                    b["lower_inclusive"] = False
-            case CompOp.GTE:
-                if b["lower"] is None or val > b["lower"]:
-                    b["lower"] = val
-                    b["lower_inclusive"] = True
-            case CompOp.LT:
-                if b["upper"] is None or val < b["upper"] or (val == b["upper"] and b["upper_inclusive"]):
-                    b["upper"] = val
-                    b["upper_inclusive"] = False
-            case CompOp.LTE:
-                if b["upper"] is None or val < b["upper"]:
-                    b["upper"] = val
-                    b["upper_inclusive"] = True
-            case CompOp.EQ:
-                # Two different EQ values on the same field can never both hold.
-                if b["eq"] is not None and b["eq"] != val:
-                    return False
-                b["eq"] = val
-            case CompOp.NEQ:
-                b["neq"].add(val)
+        if not _apply_comparison_bound(b, cond.op, val):
+            return False
 
     # Check each field's bounds for contradictions. lo/hi are None when that side
     # is unbounded, so guard every comparison against None.
@@ -427,16 +501,28 @@ def compose_same_field_value_expr(effects: list, field_name: str, var: str = "it
 def _bounds_guarded(effect: SimpleEffect, field_def) -> bool:
     """Whether a numeric bounds guard applies to `effect` on `field_def`.
 
-    Only int/float fields with a min/max are guarded, and ArithExpr SetFields are
-    exempt (their result varies with inputs and the happy path can't be kept green).
+    Only int/float fields with a min/max are guarded. The effect type does not matter.
     """
     if not (isinstance(field_def.type, str) and field_def.type in ("int", "float")):
         return False
     if field_def.minimum is None and field_def.maximum is None:
         return False
-    if isinstance(effect, SetField) and isinstance(effect.value, ArithExpr):
-        return False
     return True
+
+
+def _int_coerce_arith(value_expr: str, field_def, has_arith: bool) -> str:
+    """Wrap a value expression in int() when storing an ArithExpr result into an int field.
+
+    The test side applies the same truncation.
+    """
+    if (
+        has_arith
+        and field_def is not None
+        and isinstance(field_def.type, str)
+        and field_def.type == "int"
+    ):
+        return f"int({value_expr})"
+    return value_expr
 
 
 def _bounds_check_lines(value_var: str, field_def, field_name: str, indent: str) -> str:
@@ -454,24 +540,6 @@ def _bounds_check_lines(value_var: str, field_def, field_name: str, indent: str)
     )
 
 
-def effect_bounds_check_python(
-    effect: SimpleEffect, field_def, var: str = "item", indent: str = "    "
-) -> str:
-    """Generate a guard that raises 409 if applying `effect` to `field_def` would
-    violate its numeric bounds. Returns '' when the field has no numeric bounds.
-
-    The action must fail with NO state change when an effect would push a field
-    past its minimum/maximum, so this check is emitted before any mutation.
-    """
-    if not _bounds_guarded(effect, field_def):
-        return ""
-    value_expr = effect_value_python_expr(effect, var)
-    return (
-        f"{indent}_new_val = {value_expr}\n"
-        + _bounds_check_lines("_new_val", field_def, effect.field_name, indent)
-    )
-
-
 def field_value_bounds_check_python(value_var: str, field_def, field_name: str, indent: str = "    ") -> str:
     """Emit a 409 bounds guard for an already-computed value bound to `value_var`.
 
@@ -486,81 +554,167 @@ def field_value_bounds_check_python(value_var: str, field_def, field_name: str, 
     return _bounds_check_lines(value_var, field_def, field_name, indent)
 
 
-def cross_entity_effect_check_python(effect: Effect, entities, idx: int, var: str = "item") -> str:
-    """Phase-1 (validate, no mutation) code for a cross-entity/for-each effect.
+def group_cross_entity_effects(effects: tuple) -> dict:
+    """Group an action's cross-entity/for-each effects by the runtime target they write.
 
-    Loads the referenced entity/entities into an indexed variable (reused by the
-    matching apply step) and raises 409 if the inner numeric effect would push a
-    field out of bounds. The load is emitted unconditionally so the apply phase can
-    reuse it, even when no bounds check applies.
+    The result is an insertion-ordered dict of key -> outer effects in effect order.
+    Same-entity effects are skipped.
     """
-    ref_field_def = entities[effect.ref_entity].fields.get(effect.effect.field_name)
-    guarded = ref_field_def is not None and _bounds_guarded(effect.effect, ref_field_def)
+    groups: dict = {}
+    for effect in effects:
+        if isinstance(effect, CrossEntityEffect):
+            key = ("ce", effect.ref_field, effect.ref_entity, effect.effect.field_name)
+        elif isinstance(effect, ForEachEffect):
+            key = ("fe", effect.list_field, effect.ref_entity, effect.effect.field_name)
+        else:
+            continue
+        groups.setdefault(key, []).append(effect)
+    return groups
 
-    if isinstance(effect, CrossEntityEffect):
+
+def composed_effects_feasible(inner_effects: list, field_def) -> bool:
+    """Return whether some starting value lets a chain of same-field effects stay in bounds.
+
+    A chain with a non-literal `set` is accepted and left to the runtime bounds check.
+    """
+    if not (isinstance(field_def.type, str) and field_def.type in ("int", "float")):
+        return True
+    if field_def.minimum is None and field_def.maximum is None:
+        return True
+
+    constant = None  # the result so far, once a literal set has pinned it
+    net = 0
+    for effect in inner_effects:
+        if isinstance(effect, SetField):
+            if isinstance(effect.value, Literal) and isinstance(effect.value.value, (int, float)):
+                constant = effect.value.value
+                net = 0
+            else:
+                return True
+        elif isinstance(effect, IncrementField):
+            if constant is not None:
+                constant += effect.amount
+            else:
+                net += effect.amount
+
+    if constant is not None:
+        if field_def.minimum is not None and constant < field_def.minimum:
+            return False
+        if field_def.maximum is not None and constant > field_def.maximum:
+            return False
+        return True
+    return clamp_increment_amount(net, field_def) == net
+
+
+def action_effects_feasible(action, entities) -> bool:
+    """Return whether every field an action writes can end up in bounds on the happy path."""
+    same_entity: dict = {}
+    for effect in action.effects:
+        if isinstance(effect, (SetField, IncrementField)):
+            same_entity.setdefault(effect.field_name, []).append(effect)
+
+    acting_entity = entities.get(action.entity)
+    if acting_entity is not None:
+        for field_name, effects in same_entity.items():
+            field_def = acting_entity.fields.get(field_name)
+            if field_def is not None and not composed_effects_feasible(effects, field_def):
+                return False
+
+    for group_effects in group_cross_entity_effects(action.effects).values():
+        representative = group_effects[0]
+        ref_entity = entities.get(representative.ref_entity)
+        if ref_entity is None:
+            continue
+        field_def = ref_entity.fields.get(representative.effect.field_name)
+        if field_def is None:
+            continue
+        if not composed_effects_feasible([e.effect for e in group_effects], field_def):
+            return False
+    return True
+
+
+def cross_entity_effect_check_python(
+    group_effects: list, entities, idx: int, var: str = "item"
+) -> str:
+    """Return the phase-1 code that validates one group of cross-entity/for-each effects.
+
+    The apply step reuses the variable this code loads. The load is therefore emitted
+    even when no bounds check applies.
+    """
+    representative = group_effects[0]
+    inner_effects = [e.effect for e in group_effects]
+    field_name = representative.effect.field_name
+    ref_field_def = entities[representative.ref_entity].fields.get(field_name)
+    guarded = ref_field_def is not None and _bounds_guarded(representative.effect, ref_field_def)
+
+    if isinstance(representative, CrossEntityEffect):
         ref_var = f"_ce_ref_{idx}"
-        code = f"    {ref_var} = repos['{effect.ref_entity}'].get({var}.{effect.ref_field})\n"
+        code = (
+            f"    {ref_var} = repos['{representative.ref_entity}']"
+            f".get({var}.{representative.ref_field})\n"
+        )
         if guarded:
-            value_expr = effect_value_python_expr(effect.effect, var=ref_var)
+            value_expr = compose_same_field_value_expr(inner_effects, field_name, var=ref_var)
             code += f"    if {ref_var} is not None:\n"
             code += f"        _new_val = {value_expr}\n"
             code += _bounds_check_lines(
-                "_new_val", ref_field_def, effect.effect.field_name, indent="        "
+                "_new_val", ref_field_def, field_name, indent="        "
             )
         return code
-    elif isinstance(effect, ForEachEffect):
+    elif isinstance(representative, ForEachEffect):
         refs_var = f"_fe_refs_{idx}"
         code = (
-            f"    {refs_var} = [repos['{effect.ref_entity}'].get(_rid) "
-            f"for _rid in ({var}.{effect.list_field} or [])]\n"
+            f"    {refs_var} = [repos['{representative.ref_entity}'].get(_rid) "
+            f"for _rid in ({var}.{representative.list_field} or [])]\n"
         )
         if guarded:
-            value_expr = effect_value_python_expr(effect.effect, var="_fe_ref")
+            value_expr = compose_same_field_value_expr(
+                inner_effects, field_name, var="_fe_ref"
+            )
             code += f"    for _fe_ref in {refs_var}:\n"
             code += f"        if _fe_ref is not None:\n"
             code += f"            _new_val = {value_expr}\n"
             code += _bounds_check_lines(
-                "_new_val", ref_field_def, effect.effect.field_name, indent="            "
+                "_new_val", ref_field_def, field_name, indent="            "
             )
         return code
-    raise ValueError(f"Not a cross-entity effect: {type(effect)}")
+    raise ValueError(f"Not a cross-entity effect: {type(representative)}")
 
 
-def cross_entity_effect_apply_python(effect: Effect, idx: int, var: str = "item") -> str:
-    """Phase-2 (apply) code for a cross-entity/for-each effect.
+def cross_entity_effect_apply_python(group_effects: list, idx: int, var: str = "item") -> str:
+    """Return the phase-2 code that applies one group of cross-entity/for-each effects.
 
-    Re-fetches the referenced entity right before updating it, rather than reusing
-    the phase-1 snapshot. When an action has several effects on the SAME referenced
-    entity (e.g. increment Customer.total_reservations AND set Customer.last_contact),
-    each must build on the previous write — a stale snapshot's full model_copy would
-    silently clobber a sibling effect's change (lost update). The repo is the single
-    source of truth, so a fresh get() sees prior effects. Phase 1 already validated all
-    bounds against the pre-mutation state, so atomicity (no partial write past a failed
-    bounds check) is preserved.
+    The code re-fetches the referenced entity before each update. A stale phase-1
+    snapshot would clobber an earlier group's write to the same entity.
     """
-    if isinstance(effect, CrossEntityEffect):
+    representative = group_effects[0]
+    inner_effects = [e.effect for e in group_effects]
+    field_name = representative.effect.field_name
+
+    if isinstance(representative, CrossEntityEffect):
         cur_var = f"_ce_cur_{idx}"
-        inner_update = effect_to_python_update(effect.effect, var=cur_var)
+        value_expr = compose_same_field_value_expr(inner_effects, field_name, var=cur_var)
         return (
-            f"    {cur_var} = repos['{effect.ref_entity}'].get({var}.{effect.ref_field})\n"
+            f"    {cur_var} = repos['{representative.ref_entity}']"
+            f".get({var}.{representative.ref_field})\n"
             f"    if {cur_var} is not None:\n"
-            f"        repos['{effect.ref_entity}'].update("
-            f"{var}.{effect.ref_field}, "
-            f"{cur_var}.model_copy(update={{{inner_update}}}))\n"
+            f"        repos['{representative.ref_entity}'].update("
+            f"{var}.{representative.ref_field}, "
+            f'{cur_var}.model_copy(update={{"{field_name}": {value_expr}}}))\n'
         )
-    elif isinstance(effect, ForEachEffect):
+    elif isinstance(representative, ForEachEffect):
         refs_var = f"_fe_refs_{idx}"
-        inner_update = effect_to_python_update(effect.effect, var="_fe_cur")
+        value_expr = compose_same_field_value_expr(inner_effects, field_name, var="_fe_cur")
         return (
             f"    for _fe_ref in {refs_var}:\n"
             f"        if _fe_ref is not None:\n"
-            f"            _fe_cur = repos['{effect.ref_entity}'].get(_fe_ref.id)\n"
+            f"            _fe_cur = repos['{representative.ref_entity}'].get(_fe_ref.id)\n"
             f"            if _fe_cur is not None:\n"
-            f"                repos['{effect.ref_entity}'].update("
+            f"                repos['{representative.ref_entity}'].update("
             f"_fe_cur.id, "
-            f"_fe_cur.model_copy(update={{{inner_update}}}))\n"
+            f'_fe_cur.model_copy(update={{"{field_name}": {value_expr}}}))\n'
         )
-    raise ValueError(f"Not a cross-entity effect: {type(effect)}")
+    raise ValueError(f"Not a cross-entity effect: {type(representative)}")
 
 
 def effect_to_nl(effect: Effect) -> str:

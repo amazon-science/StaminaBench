@@ -136,13 +136,15 @@ class TestDockerEnvironmentExecution:
         cmd = ["python3", "-c", "print('hello')"]
         dockerized = docker_env.dockerize_command(cmd)
 
-        # Verify structure
+        # docker exec [-u uid:gid] -w <workdir> <container_id> <cmd...>
         assert dockerized[0] == "docker"
         assert dockerized[1] == "exec"
-        assert dockerized[2] == "-w"
-        assert dockerized[3] == "/workspace"
-        assert dockerized[4] == docker_env.container_id
-        assert dockerized[5:] == cmd
+        # The host uid:gid avoids root-owned files in the mounted workspace.
+        assert "-u" in dockerized
+        w_idx = dockerized.index("-w")
+        assert dockerized[w_idx + 1] == "/workspace"
+        assert dockerized[w_idx + 2] == docker_env.container_id
+        assert dockerized[w_idx + 3:] == cmd
 
         # Test that the dockerized command actually works
         import subprocess

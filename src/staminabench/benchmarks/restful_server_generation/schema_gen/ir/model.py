@@ -47,6 +47,22 @@ class FieldDef:
     relation: Optional[RelationMeta] = None
 
 
+def numeric_sampling_window(field_def: "FieldDef", lo_default, hi_default):
+    """Return the `[lo, hi]` window to sample a value for this numeric field from.
+
+    A declared bound always wins. A default that would invert the window moves onto the
+    declared bound instead of being swapped.
+    """
+    lo = field_def.minimum if field_def.minimum is not None else lo_default
+    hi = field_def.maximum if field_def.maximum is not None else hi_default
+    if lo > hi:
+        if field_def.minimum is None:
+            lo = hi
+        else:
+            hi = lo
+    return lo, hi
+
+
 @dataclass(frozen=True)
 class EntityDef:
     name: str

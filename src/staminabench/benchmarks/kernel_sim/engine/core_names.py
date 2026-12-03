@@ -1,0 +1,5 @@
+"""Names shared by the core and the features."""
+
+READY, RUNNING, BLOCKED, EXITED, KILLED = "READY", "RUNNING", "BLOCKED", "EXITED", "KILLED"
+TERMINATED = (EXITED, KILLED)
+MIN_PRIO, MAX_PRIO = 1, 9

@@ -8,7 +8,10 @@ from dataclasses import dataclass
 from typing import List, Dict, Any, Optional, Union
 import numpy as np
 import string
-from .model import IR, EntityDef, AnalyticsEndpoint, FieldDef, RefType, ListType, ScopeAll, ScopeEntity, DATETIME_FORMAT
+from .model import (
+    IR, EntityDef, AnalyticsEndpoint, FieldDef, RefType, ListType, ScopeAll, ScopeEntity,
+    DATETIME_FORMAT, numeric_sampling_window,
+)
 from ..rng_utils import ensure_rng
 
 logger = logging.getLogger(__name__)
@@ -55,16 +58,16 @@ def _generate_field_value(
 
     # Handle integers
     if field_def.type == "int":
-        min_val = field_def.minimum if field_def.minimum is not None else 0
-        max_val = field_def.maximum if field_def.maximum is not None else 1000
+        min_val, max_val = numeric_sampling_window(field_def, 0, 1000)
         value = int(rng.integers(int(min_val), int(max_val) + 1))  # Convert to Python int
         return str(value) if for_code_generation else value
 
     # Handle floats
     if field_def.type == "float":
-        min_val = field_def.minimum if field_def.minimum is not None else 0.0
-        max_val = field_def.maximum if field_def.maximum is not None else 1000.0
+        min_val, max_val = numeric_sampling_window(field_def, 0.0, 1000.0)
         value = float(round(rng.uniform(min_val, max_val), 2))  # Convert to Python float
+        # Rounding can push the value past a bound (a minimum of 0.001 rounds to 0.0).
+        value = min(max(value, min_val), max_val)
         return str(value) if for_code_generation else value
 
     # Handle datetime
@@ -317,6 +320,13 @@ class CRUDTestSpec(TestSpec):
     entity: EntityDef
     test_data: Dict[str, Any]
 
+    def _update_step(self) -> str:
+        """Return the UPDATE step's mutation of `name`, fitted to the field's own constraints."""
+        field_def = self.entity.fields.get("name")
+        if field_def is None or field_def.type != "string":
+            return ""
+        return f'    update_data["name"] = {_safe_string("Updated Name", field_def)!r}\n'
+
     def generate_code(self) -> str:
         entity_name = self.entity.name
         entity_lower = entity_name.lower()
@@ -336,9 +346,7 @@ def test_{entity_lower}_crud(client):
 
     # Test UPDATE
     update_data = data.copy()
-    if "name" in update_data:
-        update_data["name"] = "Updated Name"
-    response = client.patch(f"/{entity_lower}/{{entity_id}}", json=update_data)
+{self._update_step()}    response = client.patch(f"/{entity_lower}/{{entity_id}}", json=update_data)
     assert response.status_code in [200, 204], f"UPDATE failed: PATCH /{entity_lower}/{{entity_id}} returned {{response.status_code}}, expected 200 or 204"
 
     # Test DELETE
@@ -377,9 +385,7 @@ def test_{entity_lower}_crud(client):
 
     # Test UPDATE
     update_data = data.copy()
-    if "name" in update_data:
-        update_data["name"] = "Updated Name"
-    response = client.patch(f"/{entity_lower}/{{entity_id}}", json=update_data)
+{self._update_step()}    response = client.patch(f"/{entity_lower}/{{entity_id}}", json=update_data)
     assert response.status_code in [200, 204], f"UPDATE failed: PATCH /{entity_lower}/{{entity_id}} returned {{response.status_code}}, expected 200 or 204"
 
     # Test DELETE
@@ -692,6 +698,16 @@ def test_{primary_lower}_{related_lower}_relationship(client):
 '''
 
 
+def _valid_float_at_bound(field_def: FieldDef, bound: float, epsilon: float) -> float:
+    """Return a float just inside `bound`, clamped to stay inside the field's other bound."""
+    value = float(bound) + epsilon
+    if field_def.minimum is not None and value < float(field_def.minimum):
+        return float(bound)
+    if field_def.maximum is not None and value > float(field_def.maximum):
+        return float(bound)
+    return value
+
+
 @dataclass
 class ValidationTestSpec(TestSpec):
     """Test specification for field validation - generates all validation tests for an entity"""
@@ -823,7 +839,7 @@ class ValidationTestSpec(TestSpec):
         if field_def.type == 'int':
             valid_data[field_name] = int(field_def.minimum)
         else:
-            valid_data[field_name] = float(field_def.minimum) + 1e-4
+            valid_data[field_name] = _valid_float_at_bound(field_def, field_def.minimum, 1e-4)
 
         # Invalid data below minimum
         invalid_data = base_data.copy()
@@ -866,7 +882,7 @@ def test_{entity_lower}_{field_name}_below_min(client):
         if field_def.type == 'int':
             valid_data[field_name] = int(field_def.maximum)
         else:
-            valid_data[field_name] = float(field_def.maximum) - 1e-4
+            valid_data[field_name] = _valid_float_at_bound(field_def, field_def.maximum, -1e-4)
 
         # Invalid data above maximum
         invalid_data = base_data.copy()
@@ -1821,6 +1837,85 @@ def test_{self.entity_lower}_{self.action_name}_effect_constraint_{self.effect_f
 '''
 
 
+@dataclass
+class ActionEffectOverflowTestSpec(TestSpec):
+    """Test that an action returns 409 with no state change when a numeric effect overflows.
+
+    When the field is on a referenced entity (`field_on_acting_entity=False`), only the status
+    is checked."""
+    entity_name: str
+    entity_lower: str
+    action_name: str
+    status_field: str
+    from_value: str
+    overflow_field: str
+    setup_data: Dict[str, Any]
+    prereq_steps: List[tuple] = None  # list of (endpoint, data) for prerequisite POSTs
+    field_on_acting_entity: bool = True
+
+    def __post_init__(self):
+        if self.prereq_steps is None:
+            self.prereq_steps = []
+
+    def generate_code(self) -> str:
+        return self._gen(standalone=False)
+
+    def generate_standalone_code(self) -> str:
+        return self._gen(standalone=True)
+
+    def _gen(self, standalone: bool) -> str:
+        reset_code = '''    # Reset database for clean state
+    reset_response = client.post("/reset", json={})
+    if reset_response.status_code not in [200, 204]:
+        pass
+
+''' if standalone else ''
+
+        prereq_code = ""
+        for endpoint, data in self.prereq_steps:
+            prereq_code += f"""    response = client.post("{endpoint}", json={data})
+    assert response.status_code in [200, 201], f"Failed to create prerequisite at {endpoint}, got {{response.status_code}}"
+"""
+
+        if self.field_on_acting_entity:
+            before_code = f'''    # Record the pre-action value of the overflowing field
+    before = client.get(f"/{self.entity_lower}/{{entity_id}}").json()
+    before_value = before["{self.overflow_field}"]
+'''
+            unchanged_assert = (
+                f'\n    assert result["{self.overflow_field}"] == before_value, '
+                f'f"Field {self.overflow_field} should be unchanged at {{before_value}}, '
+                f'got {{result.get(\'{self.overflow_field}\')}}"'
+            )
+        else:
+            before_code = ""
+            unchanged_assert = ""
+
+        return f'''@feedback_message("Action {self.action_name} effect-overflow test failed for {self.entity_name} (from {self.from_value}, {self.overflow_field})")
+def test_{self.entity_lower}_{self.action_name}_from_{self.from_value}(client):
+    """Test {self.action_name} 409s when its effect on {self.overflow_field} would exceed bounds"""
+{reset_code}{prereq_code}    # Create entity in the right state; conditions are satisfied but an effect overflows
+    data = {self.setup_data}
+    data["{self.status_field}"] = "{self.from_value}"
+    response = client.post("/{self.entity_lower}", json=data)
+    assert response.status_code in [200, 201], f"Failed to create {self.entity_name}, got {{response.status_code}}, content: {{str(response.content)[:200]}}"
+
+    entity_id = data["id"]
+
+{before_code}    # Call action — the effect would push {self.overflow_field} out of range, so it must fail
+    response = client.post(f"/{self.entity_lower}/{{entity_id}}/{self.action_name}")
+    assert response.status_code in [400, 409], f"Expected 400 or 409 when effect overflows, got {{response.status_code}}, content: {{str(response.content)[:200]}}"
+
+    # Verify no state change: status and the overflowing field are unchanged
+    response = client.get(f"/{self.entity_lower}/{{entity_id}}")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["{self.status_field}"] == "{self.from_value}", f"Status should be unchanged at '{self.from_value}', got '{{result.get('{self.status_field}')}}'"{unchanged_assert}
+
+    return True
+'''
+
+
 def generate_test_specs(ir: IR) -> List[TestSpec]:
     """Generate test specifications from IR"""
     specs = []
@@ -1985,10 +2080,45 @@ def generate_test_specs(ir: IR) -> List[TestSpec]:
             for _, data, _, ref_id in effect_prereqs_raw:
                 if ref_id in effect_prereq_data_map:
                     effect_prereq_data_map[ref_id] = dict(data)
+            # This check must come after every pass that touches the seed or the prereqs.
+            _verify_happy_path_satisfies_guards(
+                action, happy_data, satisfy_prereqs_raw + effect_prereqs_raw, ir
+            )
+
+            # A seed whose composed effects leave a field's bounds gets a 409 test instead.
+            overflow_field = _effects_overflow_field(action, happy_data, entity)
+            field_on_acting_entity = True
+            if overflow_field is None:
+                # Cross-entity effects on one field compose. Each can be in range while the sum
+                # overflows.
+                ce_overflow = _cross_entity_effects_overflow(
+                    action, effect_prereq_data_map, ce_ref_id_map, ir,
+                    count_limits=count_limits,
+                )
+                if ce_overflow is not None:
+                    ce_entity, ce_field = ce_overflow
+                    overflow_field = ce_field
+                    field_on_acting_entity = ce_field in entity.fields
+
+            if overflow_field is not None:
+                specs.append(ActionEffectOverflowTestSpec(
+                    name=f"{entity_lower}_{action.name}_from_{from_val}",
+                    description=f"Action {action.name} 409s (effect on {overflow_field} out of bounds) from {from_val}",
+                    entity_name=action.entity,
+                    entity_lower=entity_lower,
+                    action_name=action.name,
+                    status_field=action.status_field,
+                    from_value=from_val,
+                    overflow_field=overflow_field,
+                    setup_data=happy_data,
+                    prereq_steps=satisfy_prereqs + effect_prereqs,
+                    field_on_acting_entity=field_on_acting_entity,
+                ))
+                continue
 
             # Build effect assertions from happy_data (not base_data)
             # because condition satisfaction may change numeric field values
-            effect_assertions = _build_effect_assertions(action, happy_data)
+            effect_assertions = _build_effect_assertions(action, happy_data, entity)
             # Add cross-entity effect assertions
             ce_assertions = _build_cross_entity_effect_assertions(
                 action, effect_prereq_data_map, ce_ref_id_map,
@@ -2190,13 +2320,19 @@ def _increment_headroom_value(field_def, amount):
         return None
     if field_def.minimum is None and field_def.maximum is None:
         return None
+    # Only a declared bound the increment moves toward can overflow.
+    if amount >= 0 and field_def.maximum is None:
+        return None
+    if amount < 0 and field_def.minimum is None:
+        return None
     lo = field_def.minimum if field_def.minimum is not None else 0
     hi = field_def.maximum if field_def.maximum is not None else lo + 1000
-    # Leave room for the increment by seeding the value on the safe side.
+    # The seed sits on the safe side. A float margin stops `seed + amount` rounding past the bound.
+    margin = 0.01 if field_def.type == "float" else 0
     if amount >= 0:
-        target = hi - amount
+        target = hi - amount - (margin if field_def.maximum is not None else 0)
     else:
-        target = lo - amount  # amount<0, so this is lo + |amount|
+        target = lo - amount + (margin if field_def.minimum is not None else 0)
     # Keep within bounds (clamp), then match the field type.
     target = max(lo, min(hi, target))
     return int(target) if field_def.type == "int" else round(float(target), 2)
@@ -2205,11 +2341,8 @@ def _increment_headroom_value(field_def, amount):
 def _condition_numeric_floor(field_name: str, conditions: tuple):
     """Tightest lower bound a field's own comparison guards require, or None.
 
-    Scans this entity's `>=`/`>` guards on the field and returns the largest value
-    the field must meet to satisfy all of them (`>` contributes val + 1 / val for
-    int / float). Returns None if no lower-bound guard constrains the field. Upper
-    guards (`<`, `<=`) and non-numeric literals are ignored — we only need the floor
-    to know whether increment headroom and condition satisfaction can coexist.
+    A `>` guard contributes val + 1 for int and val + 0.01 for float, the step
+    `_satisfy_condition` takes.
     """
     from .action_model import Comparison, And, FieldRef, Literal, CompOp
 
@@ -2231,7 +2364,7 @@ def _condition_numeric_floor(field_name: str, conditions: tuple):
                 if cond.op == CompOp.GTE:
                     _consider(v)
                 elif cond.op == CompOp.GT and isinstance(v, (int, float)):
-                    _consider(v + 1 if isinstance(v, int) else v)
+                    _consider(v + 1 if isinstance(v, int) else v + 0.01)
 
     for c in conditions:
         _walk(c)
@@ -2241,12 +2374,7 @@ def _condition_numeric_floor(field_name: str, conditions: tuple):
 def _condition_numeric_ceiling(field_name: str, conditions: tuple):
     """Tightest upper bound a field's own comparison guards allow, or None.
 
-    Mirror of `_condition_numeric_floor` for `<`/`<=` guards: returns the smallest value
-    the field must stay at or below to satisfy all of them (`<` contributes val - 1 / val
-    for int / float). Needed for a NEGATIVE increment on a field guarded only by an upper
-    bound: the headroom seat sits near the minimum, which still satisfies the upper guard,
-    but the old code skipped condition fields with no lower floor and left the
-    satisfied value (which could be near the min) to trip the bound after the decrement.
+    Mirror of `_condition_numeric_floor` for `<`/`<=` guards.
     """
     from .action_model import Comparison, And, FieldRef, Literal, CompOp
 
@@ -2268,11 +2396,51 @@ def _condition_numeric_ceiling(field_name: str, conditions: tuple):
                 if cond.op == CompOp.LTE:
                     _consider(v)
                 elif cond.op == CompOp.LT and isinstance(v, (int, float)):
-                    _consider(v - 1 if isinstance(v, int) else v)
+                    _consider(v - 1 if isinstance(v, int) else v - 0.01)
 
     for c in conditions:
         _walk(c)
     return ceiling
+
+
+def _condition_pinned_value(field_name: str, conditions: tuple):
+    """Return the value an `==` guard pins a field to, or None if no such guard exists.
+
+    Headroom passes must not re-seat a pinned field.
+    """
+    from .action_model import Comparison, And, FieldRef, Literal, CompOp
+
+    for cond in conditions:
+        stack = [cond]
+        while stack:
+            c = stack.pop()
+            if isinstance(c, And):
+                stack.extend(c.conditions)
+            elif (isinstance(c, Comparison) and c.op == CompOp.EQ
+                    and isinstance(c.left, FieldRef) and c.left.path[-1] == field_name
+                    and isinstance(c.right, Literal)):
+                return c.right.value
+    return None
+
+
+def _list_subcondition_pinned(conditions, list_field: str, field_name: str):
+    """Return the value an `==` sub-guard pins `field_name` to over `list_field`, or None."""
+    from .action_model import Comparison, And, AnyAll, FieldRef, Literal, CompOp
+
+    for cond in conditions:
+        stack = [cond]
+        while stack:
+            c = stack.pop()
+            if isinstance(c, And):
+                stack.extend(c.conditions)
+            elif isinstance(c, AnyAll) and c.list_field == list_field:
+                sub = c.sub_condition
+                if (isinstance(sub, Comparison) and sub.op == CompOp.EQ
+                        and isinstance(sub.left, FieldRef)
+                        and sub.left.path[-1] == field_name
+                        and isinstance(sub.right, Literal)):
+                    return sub.right.value
+    return None
 
 
 def _give_increment_headroom(action, happy_data: Dict[str, Any], entity, ir) -> None:
@@ -2319,6 +2487,9 @@ def _give_increment_headroom(action, happy_data: Dict[str, Any], entity, ir) -> 
         # guard window [floor, ceiling]. The headroom value already sits on the safe side
         # (near max for +amount, near min for -amount); we only clip it back to the guard
         # bound on the OPPOSITE side and bail if the increment can't fit in the window.
+        if _condition_pinned_value(fname, action.conditions) is not None:
+            # An `== N` guard leaves no headroom. conditions_satisfiable checks the increment fits.
+            continue
         floor = _condition_numeric_floor(fname, action.conditions)      # >= / >  (lower)
         ceiling = _condition_numeric_ceiling(fname, action.conditions)  # <= / <  (upper)
         if amount >= 0:
@@ -2342,12 +2513,7 @@ def _give_increment_headroom(action, happy_data: Dict[str, Any], entity, ir) -> 
 
 
 def _list_fields_in_conditions(conditions: tuple) -> set:
-    """Collect (list_field, referenced_field) pairs that an aggregate/anyall guard reads.
-
-    A ForEachEffect's referenced entities can also be members of a list the action's
-    conditions aggregate over (e.g. a sum over the same list field). Re-seeding such a
-    field for increment headroom would break the condition prereqs, so callers skip it.
-    """
+    """Collect (list_field, referenced_field) pairs that an aggregate/anyall guard reads."""
     from .action_model import Comparison, And, AnyAll, Aggregate, FieldRef
 
     pairs = set()
@@ -2439,6 +2605,204 @@ def _list_subcondition_ceiling(conditions, list_field: str, field_name: str):
     return ceiling
 
 
+def _aggregate_guard_reads(conditions, list_field: str, field_name: str):
+    """Return the aggregate guard that reads `field_name` over `list_field`, or None."""
+    from .action_model import Comparison, And, Aggregate
+
+    found = None
+
+    def _walk(cond):
+        nonlocal found
+        if isinstance(cond, And):
+            for sub in cond.conditions:
+                _walk(sub)
+        elif isinstance(cond, Comparison) and isinstance(cond.left, Aggregate):
+            agg = cond.left
+            if agg.list_field == list_field and agg.value_field == field_name:
+                found = cond
+
+    for c in conditions:
+        _walk(c)
+    return found
+
+
+def _increment_safe_window(field_def, amount):
+    """Return the values a field may hold with both the value and `value + amount` in bounds.
+
+    Returns `(lo, hi)`, with either side None when the field declares no such bound.
+    """
+    lo, hi = field_def.minimum, field_def.maximum
+    if amount >= 0:
+        if hi is not None:
+            hi = hi - amount
+    else:
+        if lo is not None:
+            lo = lo - amount
+    return lo, hi
+
+
+def _clamp_to(value, lo, hi, field_def):
+    """Return `value` pulled inside `[lo, hi]` and coerced back to the field's declared type."""
+    if lo is not None:
+        value = max(value, lo)
+    if hi is not None:
+        value = min(value, hi)
+    return int(value) if field_def.type == "int" else round(float(value), 2)
+
+
+def _fit_aggregate_guarded_increments(aggregate_guarded, prereqs_raw, ir, action) -> None:
+    """Re-seat aggregate-guarded members so they satisfy their guard and absorb their increment.
+
+    Raises RuntimeError when no seating satisfies both.
+    """
+    if not aggregate_guarded:
+        return
+
+    from .action_model import CompOp, Literal
+
+    data_by_ref = {ref_id: data for _, data, _, ref_id in prereqs_raw}
+    by_list = {}
+    for (ref_id, field_name), (amount, ref_entity_name, list_field) in aggregate_guarded.items():
+        by_list.setdefault((list_field, field_name, ref_entity_name), []).append((ref_id, amount))
+
+    for (list_field, field_name, ref_entity_name), members in by_list.items():
+        ref_entity = ir.entities.get(ref_entity_name)
+        if ref_entity is None:
+            continue
+        field_def = ref_entity.fields.get(field_name)
+        if field_def is None or field_def.type not in ("int", "float"):
+            continue
+        if not all(isinstance(data_by_ref[r].get(field_name), (int, float)) for r, _ in members):
+            continue
+
+        cond = _aggregate_guard_reads(action.conditions, list_field, field_name)
+        if cond is None or not isinstance(cond.right, Literal):
+            continue
+        threshold = cond.right.value
+
+        # Members of one list can carry different accumulated amounts.
+        windows = {r: _increment_safe_window(field_def, amt) for r, amt in members}
+
+        for ref_id, amount in members:
+            lo, hi = windows[ref_id]
+            if lo is not None and hi is not None and lo > hi:
+                raise RuntimeError(
+                    f"For-each increment of {amount} on {ref_entity_name}.{field_name} cannot be "
+                    f"seated at all: the field's bounds (min={field_def.minimum}, "
+                    f"max={field_def.maximum}) leave no value that is itself in range and still "
+                    f"in range after the increment. Safe window would be ({lo}, {hi}), which is "
+                    f"empty, so the GT would answer 409 to its own happy path."
+                )
+
+        def _sum_over_list():
+            """Return the sum the GT will compute, over all prereqs in the list, guarded or not."""
+            return sum(
+                data.get(field_name, 0) or 0
+                for _ep, data, of, _rid in prereqs_raw
+                if of == list_field
+            )
+
+        def _holds():
+            total = _sum_over_list()
+            return {
+                CompOp.GT: total > threshold,
+                CompOp.GTE: total >= threshold,
+                CompOp.EQ: total == threshold,
+                CompOp.LT: total < threshold,
+                CompOp.LTE: total <= threshold,
+                CompOp.NEQ: total != threshold,
+            }.get(cond.op, False)
+
+        for ref_id, _amount in members:
+            lo, hi = windows[ref_id]
+            data = data_by_ref[ref_id]
+            data[field_name] = _clamp_to(data[field_name], lo, hi, field_def)
+
+        if _holds():
+            continue
+
+        # The clamp broke the guard. The window ends that favour the operator are the best seats.
+        if cond.op in (CompOp.GT, CompOp.GTE, CompOp.NEQ):
+            end = 1  # toward each window's upper bound
+        elif cond.op in (CompOp.LT, CompOp.LTE):
+            end = -1
+        else:
+            end = 0  # EQ has no monotone extreme to aim for
+
+        if end:
+            for ref_id, _amount in members:
+                lo, hi = windows[ref_id]
+                bound = hi if end > 0 else lo
+                if bound is not None:
+                    data_by_ref[ref_id][field_name] = _clamp_to(bound, lo, hi, field_def)
+            if _holds():
+                continue
+
+        seated = {r: data_by_ref[r][field_name] for r, _ in members}
+        raise RuntimeError(
+            f"For-each increment on {ref_entity_name}.{field_name} cannot be seated so that "
+            f"the members both satisfy the guard "
+            f"sum({list_field}.{field_name}) {cond.op.value} {threshold} and stay inside the "
+            f"field's bounds (min={field_def.minimum}, max={field_def.maximum}) after the "
+            f"increment. Safe windows: {windows}. Best seats found: {seated}."
+        )
+
+
+class _GuardSeed:
+    """A seeded entity exposed as attributes, which is how the GT's guard expression reads it.
+
+    Missing fields read as None, like an unset optional field on a pydantic model.
+    """
+
+    def __init__(self, data: Dict[str, Any]):
+        self.__dict__.update(data)
+
+    def __getattr__(self, name):
+        return None
+
+
+class _GuardRepo:
+    """The MemoryRepo subset the guard expression uses, a `get(id)` returning None if absent."""
+
+    def __init__(self, seeds: Dict[str, _GuardSeed]):
+        self._seeds = seeds
+
+    def get(self, ref_id):
+        return self._seeds.get(ref_id)
+
+
+def _verify_happy_path_satisfies_guards(action, happy_data, prereqs_raw, ir) -> None:
+    """Check that a happy-path seed actually satisfies every guard of the action it tests.
+
+    Raises RuntimeError on a violated guard. Guards the seed alone cannot decide are skipped.
+    """
+    from .action_model import condition_to_python_expr
+
+    if not action.conditions:
+        return
+
+    # Prereq ref ids are unique within a test. One shared table answers every entity's lookups.
+    shared = {data.get("id", ref_id): _GuardSeed(data) for _, data, _, ref_id in prereqs_raw}
+    repos = {name: _GuardRepo(shared) for name in ir.entities}
+    item = _GuardSeed(happy_data)
+
+    for cond in action.conditions:
+        expr = condition_to_python_expr(cond, var="item")
+        try:
+            holds = eval(expr, {"repos": repos, "item": item, "len": len, "sum": sum,
+                                "any": any, "all": all})
+        except (TypeError, ValueError, AttributeError):
+            # The seed alone cannot decide this guard.
+            continue
+        if not holds:
+            raise RuntimeError(
+                f"Happy-path seed for action '{action.name}' on {action.entity} does not "
+                f"satisfy its own guard `{expr}`. The ground truth would answer 409 and the "
+                f"generated suite would fail against it. Seed: {happy_data}. "
+                f"Prereqs: {[data for _, data, _, _ in prereqs_raw]}"
+            )
+
+
 def _give_cross_entity_increment_headroom(action, prereqs_raw, ir) -> None:
     """Seed cross-entity / for-each IncrementField target fields with headroom.
 
@@ -2456,24 +2820,26 @@ def _give_cross_entity_increment_headroom(action, prereqs_raw, ir) -> None:
     count(shifts) >= 5 with a for-each increment over the same `shifts` list). Seeding
     only effect prereqs would leave the condition-created items near the bound.
 
-    Skips a for-each target field that an aggregate/anyall condition also reads over the
-    same list field — re-seeding it would break the condition's prereq values.
+    A target field that an aggregate guard reads goes to `_fit_aggregate_guarded_increments`.
+    One that an `==` list sub-guard pins is skipped.
     """
     from .action_model import IncrementField, CrossEntityEffect, ForEachEffect
 
     protected = _list_fields_in_conditions(action.conditions)
 
-    # Total increment applied to each (ref_id, field) so a chain of effects sharing a
-    # prereq leaves room for the full sum. Track the ref entity to look up bounds, and
-    # the condition floor (if a list guard reads the same field) so the re-seated value
-    # still satisfies the guard.
-    totals = {}  # (ref_id, field_name) -> [accumulated_amount, ref_entity_name, floor]
+    # Increments are summed per (ref_id, field) to leave room for chained effects on one prereq.
+    # The floor and ceiling keep the re-seat inside a list guard's window.
+    totals = {}  # (ref_id, field_name) -> [accumulated_amount, ref_entity_name, floor, ceiling]
+    # (ref_id, field_name) -> [accumulated_amount, ref_entity_name, owner_field] for the pairs
+    # an aggregate guard owns. `_fit_aggregate_guarded_increments` re-seats them later.
+    aggregate_guarded = {}
     for effect in action.effects:
         if not isinstance(effect, (CrossEntityEffect, ForEachEffect)):
             continue
         inner = effect.effect
         if not isinstance(inner, IncrementField):
             continue
+        agg_owned = False
         if isinstance(effect, CrossEntityEffect):
             owner_field = effect.ref_field
             floor = ceiling = None
@@ -2482,9 +2848,17 @@ def _give_cross_entity_increment_headroom(action, prereqs_raw, ir) -> None:
             # A list guard may read this same field over the same list (e.g.
             # all(shifts, hours >= 20) with a for-each increment on hours). Don't skip:
             # _satisfy_condition seeds members at the guard bound, so the increment 409s.
-            # Re-seat to the headroom value but keep it inside the guard window — track
-            # both the lower floor (>=/>) and upper ceiling (<=/<) of the sub-condition.
+            # The re-seat stays inside the guard window [floor, ceiling].
             if (effect.list_field, inner.field_name) in protected:
+                if _list_subcondition_pinned(action.conditions, effect.list_field,
+                                             inner.field_name) is not None:
+                    # An `== N` pin admits only one seed.
+                    continue
+                if _aggregate_guard_reads(action.conditions, effect.list_field,
+                                          inner.field_name) is not None:
+                    # An aggregate guard has no per-member window. The members are re-seated
+                    # as a group by `_fit_aggregate_guarded_increments`.
+                    agg_owned = True
                 floor = _list_subcondition_floor(action.conditions, effect.list_field,
                                                  inner.field_name)
                 ceiling = _list_subcondition_ceiling(action.conditions, effect.list_field,
@@ -2492,16 +2866,15 @@ def _give_cross_entity_increment_headroom(action, prereqs_raw, ir) -> None:
             else:
                 floor = ceiling = None
         endpoint = f"/{effect.ref_entity.lower()}"
+        target = aggregate_guarded if agg_owned else totals
         for _ep, _data, of, ref_id in prereqs_raw:
             if _ep == endpoint and of == owner_field:
                 key = (ref_id, inner.field_name)
-                if key in totals:
-                    totals[key][0] += inner.amount
+                if key in target:
+                    target[key][0] += inner.amount
                 else:
-                    totals[key] = [inner.amount, effect.ref_entity, floor, ceiling]
-
-    if not totals:
-        return
+                    target[key] = ([inner.amount, effect.ref_entity, owner_field] if agg_owned
+                                   else [inner.amount, effect.ref_entity, floor, ceiling])
 
     data_by_ref = {ref_id: data for _, data, _, ref_id in prereqs_raw}
     for (ref_id, field_name), (amount, ref_entity_name, floor, ceiling) in totals.items():
@@ -2532,17 +2905,17 @@ def _give_cross_entity_increment_headroom(action, prereqs_raw, ir) -> None:
         value = int(value) if field_def.type == "int" else round(float(value), 2)
         data_by_ref[ref_id][field_name] = value
 
+    # This runs last. Its sum reads the final seats of the members re-seated above.
+    _fit_aggregate_guarded_increments(aggregate_guarded, prereqs_raw, ir, action)
 
-def _build_effect_assertions(action, base_data: Dict[str, Any]) -> List[str]:
-    """Build assertion code strings for verifying action effects."""
+
+def _composed_expected_by_field(action, base_data: Dict[str, Any], entity) -> Dict[str, Any]:
+    """Compute the expected value per same-entity effect field after all effects apply."""
     from .action_model import (
-        SetField, IncrementField, Literal, FieldRef, ArithExpr,
+        SetField, IncrementField, Literal, ArithExpr,
         CrossEntityEffect, ForEachEffect,
     )
 
-    # Accumulate the expected value per field so multiple effects on the same field
-    # produce ONE assertion reflecting the composed result (matching the server, which
-    # chains same-field effects). A separate assertion per effect would conflict.
     expected_by_field = {}  # field_name -> expected value (in effect order)
     for effect in action.effects:
         if isinstance(effect, (CrossEntityEffect, ForEachEffect)):
@@ -2553,7 +2926,11 @@ def _build_effect_assertions(action, base_data: Dict[str, Any]) -> List[str]:
             if isinstance(effect.value, Literal):
                 expected_by_field[effect.field_name] = effect.value.value
             elif isinstance(effect.value, ArithExpr):
-                expected_by_field[effect.field_name] = effect.value.eval(base_data)
+                value = effect.value.eval(base_data)
+                fdef = entity.fields.get(effect.field_name)
+                if fdef is not None and isinstance(fdef.type, str) and fdef.type == "int":
+                    value = int(value)  # the GT truncates int targets the same way
+                expected_by_field[effect.field_name] = value
         elif isinstance(effect, IncrementField):
             # Chain from the running expected value if a prior effect set this field,
             # otherwise from the entity's initial value.
@@ -2562,6 +2939,21 @@ def _build_effect_assertions(action, base_data: Dict[str, Any]) -> List[str]:
             )
             expected_by_field[effect.field_name] = current + effect.amount
 
+    return expected_by_field
+
+
+def _effects_overflow_field(action, base_data: Dict[str, Any], entity):
+    """Return the first same-entity effect field whose composed result leaves its bounds, or None."""
+    expected = _composed_expected_by_field(action, base_data, entity)
+    for field_name, value in expected.items():
+        if _value_out_of_bounds(value, entity.fields.get(field_name)):
+            return field_name
+    return None
+
+
+def _build_effect_assertions(action, base_data: Dict[str, Any], entity) -> List[str]:
+    """Build assertion code strings for verifying action effects."""
+    expected_by_field = _composed_expected_by_field(action, base_data, entity)
     assertions = [
         _float_assert("result", field_name, expected)
         for field_name, expected in expected_by_field.items()
@@ -2590,13 +2982,10 @@ def _build_cross_entity_effect_assertions(
         count_limits = {}
 
     assertions = []
-    fe_counter = 0  # separate counter for for-each IDs
 
-    # Accumulate CrossEntityEffect results per (ref_id, field_name).
-    # Multiple effects sharing the same ref_id (via dedup in ce_ref_id_map)
-    # must be accumulated so assertions reflect the final state after ALL
-    # effects are applied sequentially by the server.
-    ce_accumulated = {}  # (ref_id, field_name) -> info dict
+    # Effects on one (ref_id, field_name) compose in order, as the server applies them.
+    # Each key holds one Python expression string for the test to evaluate.
+    ce_accumulated = {}  # (ref_id, field_name) -> {meta, 'expr': str}
     for i, effect in enumerate(action.effects):
         if not isinstance(effect, CrossEntityEffect):
             continue
@@ -2612,101 +3001,205 @@ def _build_cross_entity_effect_assertions(
         }
 
         if isinstance(inner, IncrementField):
-            if key in ce_accumulated and ce_accumulated[key]['type'] == 'increment':
-                ce_accumulated[key]['amount'] += inner.amount
+            if key in ce_accumulated:
+                base = ce_accumulated[key]['expr']  # the prior effect's result
             else:
                 ref_data = prereq_data_map.get(ref_id, {})
                 initial = ref_data.get(inner.field_name, 0) or 0
-                ce_accumulated[key] = {
-                    **meta, 'type': 'increment',
-                    'initial': initial, 'amount': inner.amount,
-                }
+                base = repr(initial)
+            ce_accumulated[key] = {**meta, 'expr': f'({base} + {inner.amount!r})'}
         elif isinstance(inner, SetField) and isinstance(inner.value, Literal):
-            ce_accumulated[key] = {**meta, 'type': 'set_literal', 'expected': inner.value.value}
+            ce_accumulated[key] = {**meta, 'expr': repr(inner.value.value)}
         elif isinstance(inner, SetField) and isinstance(inner.value, FieldRef):
-            ce_accumulated[key] = {
-                **meta, 'type': 'set_fieldref', 'src_field': inner.value.path[-1],
-            }
+            # The test resolves this against the acting entity's data.
+            ce_accumulated[key] = {**meta, 'expr': f'data["{inner.value.path[-1]}"]'}
         elif isinstance(inner, SetField) and isinstance(inner.value, ArithExpr):
             raise RuntimeError(
                 f"ArithExpr cross-entity effect not implemented in test assertions: "
                 f"{effect.ref_entity}.{inner.field_name} = {inner.value.src}"
             )
 
-    # Emit one assertion per (ref_id, field_name) from accumulated results
+    # A set_fieldref's type is unknown here. The test picks float or exact comparison at runtime.
     for (ref_id, field_name), info in ce_accumulated.items():
         ref_lower = info['ref_lower']
         ref_field = info['ref_field']
         ref_entity = info['ref_entity']
-        if info['type'] == 'set_literal':
-            assertions.append(
-                f'# Verify cross-entity effect on {ref_entity}\n'
-                f'    _ce_resp = client.get(f"/{ref_lower}/{{data[\'{ref_field}\']}}") \n'
-                f'    assert _ce_resp.status_code == 200\n'
-                f'    _ce_data = _ce_resp.json()\n'
-                f'    {_float_assert("_ce_data", field_name, info["expected"], ref_entity)}'
-            )
-        elif info['type'] == 'set_fieldref':
-            src_field = info['src_field']
-            assertions.append(
-                f'# Verify cross-entity effect on {ref_entity} (field ref)\n'
-                f'    _ce_resp = client.get(f"/{ref_lower}/{{data[\'{ref_field}\']}}") \n'
-                f'    assert _ce_resp.status_code == 200\n'
-                f'    _ce_data = _ce_resp.json()\n'
-                f'    _expected = data["{src_field}"]\n'
-                f'    if isinstance(_expected, float):\n'
-                f'        assert abs(_ce_data["{field_name}"] - _expected) < 1e-9, '
-                f'f"Expected {ref_entity}.{field_name} approx {{_expected}}, '
-                f'got {{_ce_data.get(\'{field_name}\')}}"'
-                f'\n    else:\n'
-                f'        assert _ce_data["{field_name}"] == _expected, '
-                f'f"Expected {ref_entity}.{field_name}={{_expected}}, '
-                f'got {{_ce_data.get(\'{field_name}\')}}"'
-            )
-        elif info['type'] == 'increment':
-            expected = info['initial'] + info['amount']
-            assertions.append(
-                f'# Verify cross-entity increment on {ref_entity}\n'
-                f'    _ce_resp = client.get(f"/{ref_lower}/{{data[\'{ref_field}\']}}") \n'
-                f'    assert _ce_resp.status_code == 200\n'
-                f'    _ce_data = _ce_resp.json()\n'
-                f'    {_float_assert("_ce_data", field_name, expected, ref_entity)}'
-            )
+        assertions.append(
+            f'# Verify cross-entity effect on {ref_entity}\n'
+            f'    _ce_resp = client.get(f"/{ref_lower}/{{data[\'{ref_field}\']}}") \n'
+            f'    assert _ce_resp.status_code == 200\n'
+            f'    _ce_data = _ce_resp.json()\n'
+            f'    _expected = {info["expr"]}\n'
+            f'    if isinstance(_expected, float):\n'
+            f'        assert abs(_ce_data["{field_name}"] - _expected) < 1e-9, '
+            f'f"Expected {ref_entity}.{field_name} approx {{_expected}}, '
+            f'got {{_ce_data.get(\'{field_name}\')}}"'
+            f'\n    else:\n'
+            f'        assert _ce_data["{field_name}"] == _expected, '
+            f'f"Expected {ref_entity}.{field_name}={{_expected}}, '
+            f'got {{_ce_data.get(\'{field_name}\')}}"'
+        )
 
+    for (list_field, ref_entity, field_name), value_by_id in _for_each_expected_values(
+        action, prereq_data_map, count_limits
+    ).items():
+        ref_lower = ref_entity.lower()
+        for fe_id, expected in value_by_id.items():
+            assertions.append(
+                f'# Verify for-each effect on {ref_entity} {fe_id}\n'
+                f'    _fe_resp = client.get("/{ref_lower}/{fe_id}") \n'
+                f'    assert _fe_resp.status_code == 200\n'
+                f'    _fe_data = _fe_resp.json()\n'
+                f'    {_float_assert("_fe_data", field_name, expected, ref_entity)}'
+            )
+    return assertions
+
+
+def _for_each_prereq_ids(effects: tuple, count_limits: dict) -> Dict[int, List[str]]:
+    """Map each ForEachEffect's index to the prereq entity ids it will iterate over.
+
+    Effects over the same list field share one set of ids. `_build_effect_prereq_steps`
+    creates exactly these entities.
+    """
+    from .action_model import ForEachEffect
+
+    ids_by_field: Dict[str, List[str]] = {}
+    ids_by_index: Dict[int, List[str]] = {}
+    counter = 0
+    for i, effect in enumerate(effects):
+        if not isinstance(effect, ForEachEffect):
+            continue
+        if effect.list_field not in ids_by_field:
+            n_fe = 2
+            if effect.list_field in count_limits:
+                n_fe = min(n_fe, max(1, count_limits[effect.list_field]))
+            ids_by_field[effect.list_field] = [f"_fe_{counter + j}" for j in range(n_fe)]
+            counter += n_fe
+        ids_by_index[i] = ids_by_field[effect.list_field]
+    return ids_by_index
+
+
+def _for_each_expected_values(
+    action, prereq_data_map: Dict[str, Dict[str, Any]], count_limits: dict
+) -> Dict[tuple, Dict[str, Any]]:
+    """Fold each for-each target's effect chain into an expected value per prereq entity.
+
+    Returns {(list_field, ref_entity, field_name): {prereq_id: value}}. A target whose chain
+    contains a non-literal set is omitted.
+    """
+    from .action_model import ForEachEffect, SetField, IncrementField, Literal
+
+    ids_by_index = _for_each_prereq_ids(action.effects, count_limits)
+
+    groups: Dict[tuple, Dict[str, Any]] = {}
     for i, effect in enumerate(action.effects):
         if not isinstance(effect, ForEachEffect):
             continue
-        # Match the actual count from _build_effect_prereq_steps
-        n_fe = 2
-        if effect.list_field in count_limits:
-            n_fe = min(n_fe, max(1, count_limits[effect.list_field]))
-        fe_ids = [f"_fe_{fe_counter + j}" for j in range(n_fe)]
-        fe_counter += n_fe
-        ref_lower = effect.ref_entity.lower()
+        key = (effect.list_field, effect.ref_entity, effect.effect.field_name)
+        entry = groups.setdefault(key, {'ids': ids_by_index[i], 'inner': []})
+        entry['inner'].append(effect.effect)
+
+    expected: Dict[tuple, Dict[str, Any]] = {}
+    for key, entry in groups.items():
+        field_name = key[2]
+        foldable = True
+        value_by_id = {
+            fe_id: prereq_data_map.get(fe_id, {}).get(field_name, 0) or 0
+            for fe_id in entry['ids']
+        }
+        for inner in entry['inner']:
+            if isinstance(inner, SetField) and isinstance(inner.value, Literal):
+                value_by_id = {fe_id: inner.value.value for fe_id in entry['ids']}
+            elif isinstance(inner, IncrementField):
+                value_by_id = {
+                    fe_id: value + inner.amount for fe_id, value in value_by_id.items()
+                }
+            else:
+                foldable = False
+                break
+        if foldable:
+            expected[key] = value_by_id
+    return expected
+
+
+def _cross_entity_expected_values(action, prereq_data_map, ce_ref_id_map) -> Dict[tuple, Any]:
+    """Fold each cross-entity target's effect chain into a concrete expected value.
+
+    Returns {(ref_id, field_name): value}. A chain with a FieldRef or ArithExpr set is omitted.
+    """
+    from .action_model import CrossEntityEffect, SetField, IncrementField, Literal
+
+    expected: Dict[tuple, Any] = {}
+    unfoldable = set()
+    for i, effect in enumerate(action.effects):
+        if not isinstance(effect, CrossEntityEffect):
+            continue
+        ref_id = ce_ref_id_map.get(i)
+        if ref_id is None:
+            continue
         inner = effect.effect
-        if isinstance(inner, SetField) and isinstance(inner.value, Literal):
-            expected = inner.value.value
-            for fe_id in fe_ids:
-                assertions.append(
-                    f'# Verify for-each effect on {effect.ref_entity} {fe_id}\n'
-                    f'    _fe_resp = client.get("/{ref_lower}/{fe_id}") \n'
-                    f'    assert _fe_resp.status_code == 200\n'
-                    f'    _fe_data = _fe_resp.json()\n'
-                    f'    {_float_assert("_fe_data", inner.field_name, expected, effect.ref_entity)}'
-                )
-        elif isinstance(inner, IncrementField):
-            for fe_id in fe_ids:
-                ref_data = prereq_data_map.get(fe_id, {})
-                initial = ref_data.get(inner.field_name, 0)
-                expected = initial + inner.amount
-                assertions.append(
-                    f'# Verify for-each increment on {effect.ref_entity} {fe_id}\n'
-                    f'    _fe_resp = client.get("/{ref_lower}/{fe_id}") \n'
-                    f'    assert _fe_resp.status_code == 200\n'
-                    f'    _fe_data = _fe_resp.json()\n'
-                    f'    {_float_assert("_fe_data", inner.field_name, expected, effect.ref_entity)}'
-                )
-    return assertions
+        key = (ref_id, inner.field_name)
+        if isinstance(inner, IncrementField):
+            if key in expected:
+                expected[key] = expected[key] + inner.amount
+            else:
+                initial = prereq_data_map.get(ref_id, {}).get(inner.field_name, 0) or 0
+                expected[key] = initial + inner.amount
+        elif isinstance(inner, SetField) and isinstance(inner.value, Literal):
+            expected[key] = inner.value.value
+            unfoldable.discard(key)
+        else:
+            unfoldable.add(key)
+            expected.pop(key, None)
+
+    return {k: v for k, v in expected.items() if k not in unfoldable}
+
+
+def _value_out_of_bounds(value, field_def) -> bool:
+    """Return whether a computed effect value falls outside a numeric field's declared bounds."""
+    if field_def is None:
+        return False
+    if not (isinstance(field_def.type, str) and field_def.type in ("int", "float")):
+        return False
+    if not isinstance(value, (int, float)):
+        return False
+    if field_def.minimum is not None and value < field_def.minimum:
+        return True
+    return field_def.maximum is not None and value > field_def.maximum
+
+
+def _cross_entity_effects_overflow(
+    action, prereq_data_map, ce_ref_id_map, ir, count_limits: dict = None
+):
+    """Return the first (ref_entity, field) whose composed result leaves its bounds, or None."""
+    from .action_model import CrossEntityEffect
+
+    ref_entity_by_id = {}
+    for i, effect in enumerate(action.effects):
+        if isinstance(effect, CrossEntityEffect):
+            ref_id = ce_ref_id_map.get(i)
+            if ref_id is not None:
+                ref_entity_by_id[ref_id] = effect.ref_entity
+
+    for (ref_id, field_name), value in _cross_entity_expected_values(
+        action, prereq_data_map, ce_ref_id_map
+    ).items():
+        ref_entity = ir.entities.get(ref_entity_by_id[ref_id])
+        if ref_entity is None:
+            continue
+        if _value_out_of_bounds(value, ref_entity.fields.get(field_name)):
+            return (ref_entity.name, field_name)
+
+    for (_list_field, ref_entity_name, field_name), value_by_id in (
+        _for_each_expected_values(action, prereq_data_map, count_limits or {}).items()
+    ):
+        ref_entity = ir.entities.get(ref_entity_name)
+        if ref_entity is None:
+            continue
+        field_def = ref_entity.fields.get(field_name)
+        if any(_value_out_of_bounds(v, field_def) for v in value_by_id.values()):
+            return (ref_entity_name, field_name)
+    return None
 
 
 def _make_condition_satisfying_data(
@@ -2715,11 +3208,89 @@ def _make_condition_satisfying_data(
     entity: EntityDef,
     ir: IR,
 ) -> Dict[str, Any]:
-    """Produce entity data that satisfies all conditions."""
+    """Produce entity data that satisfies all conditions.
+
+    `!=` guards are seated last, inside the window the other guards leave.
+    """
+    from .action_model import Comparison, FieldRef, Literal, CompOp, And
+
+    def _is_neq_on_field(cond) -> bool:
+        return (isinstance(cond, Comparison) and cond.op == CompOp.NEQ
+                and isinstance(cond.left, FieldRef) and isinstance(cond.right, Literal))
+
+    # A `!=` nested in an `And` needs the same reordering as a top-level one.
+    def _flatten(conds):
+        flat = []
+        for c in conds:
+            if isinstance(c, And):
+                flat.extend(_flatten(c.conditions))
+            else:
+                flat.append(c)
+        return flat
+
     data = dict(base_data)
-    for cond in conditions:
+    flat = _flatten(list(conditions))
+    ordered = [c for c in flat if not _is_neq_on_field(c)]
+    neq_conditions = [c for c in flat if _is_neq_on_field(c)]
+    for cond in ordered:
         _satisfy_condition(data, cond, entity, ir)
+    for cond in neq_conditions:
+        _satisfy_condition(data, cond, entity, ir,
+                           sibling_bounds=_sibling_field_bounds(conditions, entity))
     return data
+
+
+def _sibling_field_bounds(conditions: tuple, entity: EntityDef) -> Dict[str, tuple]:
+    """Return the window each field's own comparison guards leave open, as {field_name: (lo, hi)}.
+
+    Strict bounds are narrowed by one step to keep the window inclusive. A field with no
+    comparison guard is absent.
+    """
+    from .action_model import Comparison, FieldRef, Literal, CompOp, And
+
+    def _flatten(conds):
+        flat = []
+        for c in conds:
+            if isinstance(c, And):
+                flat.extend(_flatten(c.conditions))
+            else:
+                flat.append(c)
+        return flat
+
+    bounds: Dict[str, tuple] = {}
+    for cond in _flatten(list(conditions)):
+        if not (isinstance(cond, Comparison) and isinstance(cond.left, FieldRef)
+                and isinstance(cond.right, Literal)):
+            continue
+        val = cond.right.value
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            continue
+        field_name = cond.left.path[-1]
+        field_def = entity.fields.get(field_name)
+        step = 1 if (field_def is not None and field_def.type == "int") else 0.01
+        lo, hi = bounds.get(field_name, (None, None))
+        match cond.op:
+            case CompOp.GT:
+                cand = val + step
+            case CompOp.GTE:
+                cand = val
+            case CompOp.LT | CompOp.LTE:
+                cand = None
+            case _:
+                continue
+        if cand is not None:
+            lo = cand if lo is None else max(lo, cand)
+        match cond.op:
+            case CompOp.LT:
+                cand = val - step
+            case CompOp.LTE:
+                cand = val
+            case _:
+                cand = None
+        if cand is not None:
+            hi = cand if hi is None else min(hi, cand)
+        bounds[field_name] = (lo, hi)
+    return bounds
 
 
 def _datetime_shift(value: str, seconds: int) -> str:
@@ -2797,9 +3368,9 @@ def _build_effect_prereq_steps(
     data_map = {}  # ref_id -> initial data dict
     ce_ref_id_map = {}  # effect_index -> ref_id (for cross-entity effects)
     ce_counter = 0
-    fe_counter = 0
     # Deduplicate CE prereqs by (ref_field, ref_entity)
     ce_seen = {}  # (ref_field, ref_entity) -> ref_id
+    fe_ids_by_index = _for_each_prereq_ids(effects, count_limits)
 
     for i, effect in enumerate(effects):
         if isinstance(effect, CrossEntityEffect):
@@ -2830,14 +3401,10 @@ def _build_effect_prereq_steps(
                     f"ForEachEffect references unknown entity: {effect.ref_entity}"
                 )
             ref_lower = effect.ref_entity.lower()
-            # Create up to 2 referenced entities for the for-each test,
-            # but respect count condition limits on the list field.
-            n_fe = 2
-            if effect.list_field in count_limits:
-                n_fe = min(n_fe, max(1, count_limits[effect.list_field]))
-            for _ in range(n_fe):
-                ref_id = f"_fe_{fe_counter}"
-                fe_counter += 1
+            # A second for-each over the same list reuses the members the first one created.
+            for ref_id in fe_ids_by_index[i]:
+                if ref_id in data_map:
+                    continue
                 ref_data = generate_entity_test_data(ref_entity_def, enums=ir.enums)
                 ref_data["id"] = ref_id
                 data_map[ref_id] = dict(ref_data)
@@ -3041,9 +3608,8 @@ def _fix_sum_prereq_values(all_prereqs_raw, conditions, ir):
             CompOp.NEQ: clamped_sum != threshold,
         }.get(cond.op, False)
         if not still_holds:
-            import logging
-            logging.getLogger(__name__).warning(
-                f"Sum prereq fix: clamping broke condition "
+            raise RuntimeError(
+                f"Sum prereq fix left condition unsatisfied: "
                 f"sum({clamped_values})={clamped_sum} {cond.op.value} {threshold}. "
                 f"Field {agg.value_field} constraints: "
                 f"min={field_def.minimum}, max={field_def.maximum}"
@@ -3130,64 +3696,65 @@ def _collect_prereq_steps(cond, entity, ir, satisfying, steps, ref_counter,
                 )
             field_def = ref_entity_def.fields[agg.value_field]
 
-            # Respect count limits on the list field
+            # `n_refs` is the first member count to try, not a ceiling. The search below can go
+            # up to `n_max`.
             capacity = _available_capacity(agg.list_field)
             n_refs = min(2, int(capacity)) if capacity != float('inf') else 2
+            # Each extra member adds a POST to the test. Without a declared capacity the cap is 12.
+            n_max = int(capacity) if capacity != float('inf') else 12
             if n_refs < 1:
                 # No capacity left; skip sum prereqs (existing items should already
                 # be handled by _fix_sum_prereq_values)
                 return
-            target_values = _sum_target_values(cond.op, threshold, n=n_refs, satisfying=satisfying)
-            if target_values is not None:
-                clamped_values = []
-                for i, target_val in enumerate(target_values):
-                    # Clamp to field constraints
-                    clamped = target_val
-                    if field_def.type == "int":
-                        clamped = int(clamped)
-                    if field_def.minimum is not None and clamped < field_def.minimum:
-                        if satisfying:
-                            clamped = field_def.minimum
-                        else:
-                            raise RuntimeError(
-                                f"Sum violation prereq needs value {clamped} but field "
-                                f"{agg.value_field} has minimum={field_def.minimum}. "
-                                f"Condition: {cond}"
-                            )
-                    if field_def.maximum is not None:
-                        clamped = min(clamped, field_def.maximum)
-                    # Clamping may have pulled in a float bound; re-coerce so an int
-                    # field never receives a float literal (e.g. 2000.0) that a strict
-                    # isinstance(value, int) validator would 422.
-                    if field_def.type == "int":
-                        clamped = int(clamped)
-                    clamped_values.append(clamped)
+            from .action_model import CompOp
 
-                # Verify the clamped sum still satisfies/violates the condition
-                clamped_sum = sum(clamped_values)
-                from .action_model import CompOp
-                condition_holds = {
-                    CompOp.GT: clamped_sum > threshold,
-                    CompOp.GTE: clamped_sum >= threshold,
-                    CompOp.EQ: clamped_sum == threshold,
-                    CompOp.LT: clamped_sum < threshold,
-                    CompOp.LTE: clamped_sum <= threshold,
-                    CompOp.NEQ: clamped_sum != threshold,
+            def _clamp(target_val):
+                """Return `target_val` moved inside the value field's declared bounds."""
+                clamped = int(target_val) if field_def.type == "int" else target_val
+                if field_def.minimum is not None:
+                    clamped = max(clamped, field_def.minimum)
+                if field_def.maximum is not None:
+                    clamped = min(clamped, field_def.maximum)
+                return int(clamped) if field_def.type == "int" else clamped
+
+            def _holds(total):
+                return {
+                    CompOp.GT: total > threshold,
+                    CompOp.GTE: total >= threshold,
+                    CompOp.EQ: total == threshold,
+                    CompOp.LT: total < threshold,
+                    CompOp.LTE: total <= threshold,
+                    CompOp.NEQ: total != threshold,
                 }.get(cond.op, False)
-                if satisfying and not condition_holds:
-                    raise RuntimeError(
-                        f"Sum prereq clamping broke satisfaction: sum({clamped_values})={clamped_sum} "
-                        f"does not satisfy {cond.op.value} {threshold}. "
-                        f"Field {agg.value_field} constraints: min={field_def.minimum}, max={field_def.maximum}"
-                    )
-                if not satisfying and condition_holds:
-                    raise RuntimeError(
-                        f"Sum prereq clamping broke violation: sum({clamped_values})={clamped_sum} "
-                        f"satisfies {cond.op.value} {threshold} (should violate). "
-                        f"Field {agg.value_field} constraints: min={field_def.minimum}, max={field_def.maximum}"
-                    )
 
-                for i, clamped in enumerate(clamped_values):
+            # A declared min or max can stop a fixed member count from reaching the needed sum.
+            # Counts are tried from `n_refs` down to 0, then up to `n_max`.
+            counts_to_try = list(range(n_refs, -1, -1)) + list(range(n_refs + 1, n_max + 1))
+            chosen = None
+            for n_try in counts_to_try:
+                if n_try == 0:
+                    candidate = []
+                else:
+                    target_values = _sum_target_values(
+                        cond.op, threshold, n=n_try, satisfying=satisfying
+                    )
+                    if target_values is None:
+                        continue
+                    candidate = [_clamp(v) for v in target_values]
+                if _holds(sum(candidate)) == satisfying:
+                    chosen = candidate
+                    break
+
+            if chosen is None:
+                raise RuntimeError(
+                    f"No member count in 0..{max(n_refs, n_max)} makes sum({agg.value_field}) "
+                    f"{'satisfy' if satisfying else 'violate'} {cond.op.value} {threshold} "
+                    f"within the field's bounds "
+                    f"(min={field_def.minimum}, max={field_def.maximum}). Condition: {cond}"
+                )
+
+            if chosen:
+                for clamped in chosen:
                     ref_id = f"_prereq_{ref_counter[0]}"
                     ref_counter[0] += 1
                     ref_data = generate_entity_test_data(ref_entity_def, enums=ir.enums)
@@ -3200,7 +3767,7 @@ def _collect_prereq_steps(cond, entity, ir, satisfying, steps, ref_counter,
                             f"non-int prereq value {clamped!r}"
                         )
                     steps.append((f"/{ref_lower}", ref_data, agg.list_field, ref_id))
-                _record_added(agg.list_field, len(clamped_values))
+                _record_added(agg.list_field, len(chosen))
 
     elif isinstance(cond, AnyAll):
         ref_entity = ir.entities.get(cond.ref_entity)
@@ -3294,6 +3861,24 @@ def _count_needed(op, val, satisfying: bool) -> int:
     return 0
 
 
+def _sum_share_at_most(threshold, n: int):
+    """Return an equal share for n items whose actual sum is verified to be <= threshold.
+
+    Raises RuntimeError if 64 float steps below `threshold / n` still overshoot.
+    """
+    import math
+
+    share = threshold / n
+    for _ in range(64):
+        if sum([share] * n) <= threshold:
+            return share
+        share = math.nextafter(share, float("-inf"))
+    raise RuntimeError(
+        f"No equal share of {threshold} across {n} items sums to <= {threshold}: "
+        f"stepped down 64 floats from {threshold / n} and still overshoots"
+    )
+
+
 def _sum_target_values(op, threshold, n: int, satisfying: bool):
     """Target values for n items so their sum satisfies/violates the comparison.
 
@@ -3323,8 +3908,8 @@ def _sum_target_values(op, threshold, n: int, satisfying: bool):
                 each = max(0, (threshold / n) - 1)
                 return [each] * n
             case CompOp.LTE:
-                each = threshold / n
-                return [each] * n
+                # n copies of `threshold / n` can round to just over the threshold.
+                return [_sum_share_at_most(threshold, n)] * n
             case _:
                 each = threshold / n
                 return [each] * n
@@ -3384,13 +3969,19 @@ def _comparable(current, candidate) -> bool:
     return isinstance(current, str) and isinstance(candidate, str)
 
 
-def _satisfy_condition(data: Dict, cond, entity: EntityDef, ir: IR):
-    """Modify data in-place to satisfy a condition."""
+def _satisfy_condition(data: Dict, cond, entity: EntityDef, ir: IR, sibling_bounds=None):
+    """Modify data in-place to satisfy a condition.
+
+    `sibling_bounds` maps a field to the inclusive (lo, hi) window its other guards leave open.
+    Only the `!=` repair uses it.
+    """
     from .action_model import Comparison, IsNull, IsNotNull, And, FieldRef, Literal, CompOp
+
+    sibling_bounds = sibling_bounds or {}
 
     if isinstance(cond, And):
         for sub in cond.conditions:
-            _satisfy_condition(data, sub, entity, ir)
+            _satisfy_condition(data, sub, entity, ir, sibling_bounds=sibling_bounds)
     elif isinstance(cond, IsNotNull):
         if isinstance(cond.expr, FieldRef):
             field_name = cond.expr.path[-1]
@@ -3419,7 +4010,44 @@ def _satisfy_condition(data: Dict, cond, entity: EntityDef, ir: IR):
                     if current is not None and current != val:
                         pass  # already satisfies !=, keep it
                     elif isinstance(val, (int, float)):
-                        data[field_name] = val + 1
+                        # The new value must stay within [min, max]. The tries are val+step,
+                        # val-step, then a scan of the range.
+                        step = 1 if (field_def is None or field_def.type == "int") else 0.01
+                        fmin = field_def.minimum if field_def is not None else None
+                        fmax = field_def.maximum if field_def is not None else None
+                        # The field's other guards can be tighter than its declared range.
+                        sib_lo, sib_hi = sibling_bounds.get(field_name, (None, None))
+                        if sib_lo is not None:
+                            fmin = sib_lo if fmin is None else max(fmin, sib_lo)
+                        if sib_hi is not None:
+                            fmax = sib_hi if fmax is None else min(fmax, sib_hi)
+
+                        def _in_range(x):
+                            if fmin is not None and x < fmin:
+                                return False
+                            if fmax is not None and x > fmax:
+                                return False
+                            return True
+
+                        candidate = val + step
+                        if not _in_range(candidate):
+                            candidate = val - step
+                        if not _in_range(candidate):
+                            # A linear scan is cheap since ranges are small in practice.
+                            candidate = None
+                            if fmin is not None and fmax is not None:
+                                lo = int(fmin) if (field_def is None or field_def.type == "int") else fmin
+                                x = lo
+                                count = 0
+                                while (fmax is None or x <= fmax) and count < 1000:
+                                    if x != val and _in_range(x):
+                                        candidate = x
+                                        break
+                                    x += step
+                                    count += 1
+                            if candidate is None:
+                                candidate = val + step  # unbounded / unsatisfiable-elsewhere
+                        data[field_name] = candidate
                     elif isinstance(val, str):
                         neq_str = _safe_string(val + "_x" if val else "other", field_def)
                         if neq_str == val:
@@ -3428,34 +4056,40 @@ def _satisfy_condition(data: Dict, cond, entity: EntityDef, ir: IR):
                     else:
                         data[field_name] = "other"
                 case CompOp.GT:
-                    # Need a value > val. Datetime (string) steps forward one second.
+                    # A datetime string steps forward one second. Canonical datetime strings sort
+                    # chronologically, which lets max() keep a tighter bound set earlier.
                     if isinstance(val, str):
                         candidate = _datetime_shift(val, 1)
+                        if _comparable(current, candidate):
+                            data[field_name] = max(current, candidate)
+                        else:
+                            data[field_name] = candidate
+                    # A numeric value that already satisfies > val is kept. It may already sit
+                    # under a sibling upper bound.
+                    elif _comparable(current, val) and current > val:
+                        data[field_name] = current
                     else:
-                        candidate = val + 1 if isinstance(val, int) else val + 1.0
-                    # Reconcile against a sibling guard's value via max(): canonical
-                    # datetime strings are totally ordered (lexicographic == chrono), so
-                    # this also protects a tighter datetime lower bound set earlier from
-                    # being clobbered by a looser one applied later.
-                    if _comparable(current, candidate):
-                        data[field_name] = max(current, candidate)
-                    else:
-                        data[field_name] = candidate
+                        step = 1 if isinstance(val, int) else 0.01
+                        data[field_name] = val + step
                 case CompOp.GTE:
                     if _comparable(current, val):
                         data[field_name] = max(current, val)
                     else:
                         data[field_name] = val
                 case CompOp.LT:
-                    # Need a value < val. Datetime (string) steps back one second.
+                    # A datetime string steps back one second. min() mirrors the GT case's max().
                     if isinstance(val, str):
                         candidate = _datetime_shift(val, -1)
+                        if _comparable(current, candidate):
+                            data[field_name] = min(current, candidate)
+                        else:
+                            data[field_name] = candidate
+                    # A numeric value that already satisfies < val is kept, as in the GT case.
+                    elif _comparable(current, val) and current < val:
+                        data[field_name] = current
                     else:
-                        candidate = val - 1 if isinstance(val, int) else val - 1.0
-                    if _comparable(current, candidate):
-                        data[field_name] = min(current, candidate)
-                    else:
-                        data[field_name] = candidate
+                        step = 1 if isinstance(val, int) else 0.01
+                        data[field_name] = val - step
                 case CompOp.LTE:
                     if _comparable(current, val):
                         data[field_name] = min(current, val)

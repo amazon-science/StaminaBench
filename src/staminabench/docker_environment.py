@@ -28,6 +28,27 @@ def find_free_port() -> int:
     return port
 
 
+def redact_env_values(cmd: List[str]) -> List[str]:
+    """A copy of the docker command `cmd` in which the value of every `-e`/`--env` flag is `<redacted>`.
+
+    These values include the AWS credentials of the host, so every docker command goes through this before it is
+    logged.
+    """
+    shown = list(cmd)
+    for i, token in enumerate(cmd):
+        if token.startswith("--env="):
+            shown[i] = "--env=" + _redact_assignment(token[len("--env="):])
+        elif i > 0 and cmd[i - 1] in ("-e", "--env"):
+            shown[i] = _redact_assignment(token)
+    return shown
+
+
+def _redact_assignment(assignment: str) -> str:
+    """`KEY=<redacted>` for `KEY=VALUE`; a bare `KEY`, which docker reads from the host, stays as it is."""
+    key, equals, _ = assignment.partition("=")
+    return f"{key}=<redacted>" if equals else key
+
+
 @dataclass
 class DockerEnvironmentConfig(ConfigBase):
     image_name: str = "agent-benchmarking:mini"
@@ -151,7 +172,7 @@ class DockerEnvironment(Environment):
             ]
         )
 
-        logger.info(f"Starting container: {' '.join(cmd)}")
+        logger.info(f"Starting container: {' '.join(redact_env_values(cmd))}")
 
         try:
             result = subprocess.run(
@@ -213,18 +234,26 @@ class DockerEnvironment(Environment):
         """Get the working directory inside the container."""
         return self.container_working_dir
 
-    def execute(self, command: str, timeout: Optional[int] = None) -> CommandOutput:
+    def execute(
+        self, command: str, timeout: Optional[int] = None, stdin: Optional[str] = None
+    ) -> CommandOutput:
         """Execute a command inside the Docker container.
 
         Args:
             command: Shell command to execute
+            timeout: Optional timeout in seconds
+            stdin: Optional string piped to the command's stdin. Large payloads belong
+                here instead of in `command`, which is limited by ARG_MAX.
 
         Returns:
             CommandOutput with stdout, stderr, returncode, and error
         """
+        # `-i` keeps stdin open so piped input reaches the command inside the container.
+        interactive = ["-i"] if stdin is not None else []
         cmd = [
             "docker",
             "exec",
+            *interactive,
             *self._exec_user_args(),
             *self.exec_env_flags,
             "-w",
@@ -240,6 +269,7 @@ class DockerEnvironment(Environment):
         try:
             result = subprocess.run(
                 cmd,
+                input=stdin,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -311,10 +341,8 @@ class DockerEnvironment(Environment):
         if parent_dir:
             self.execute(f"mkdir -p '{parent_dir}'")
 
-        # Write content using heredoc to handle special characters
-        # Escape single quotes in content
-        escaped_content = content.replace("'", "'\"'\"'")
-        result = self.execute(f"cat > '{path}' << 'EOF'\n{content}\nEOF")
+        # The content goes through stdin. A large file in the command would overflow ARG_MAX.
+        result = self.execute(f"cat > '{path}'", stdin=content)
 
         if result.returncode != 0:
             logger.error(f"Error writing file {path}: {result.stderr}")
@@ -528,6 +556,9 @@ class DockerEnvironment(Environment):
 
         Returns:
             bool: True if a process was found and killed, False otherwise
+
+        Raises:
+            RuntimeError: If the port is still in use after the kill.
         """
         if not hasattr(self, "container_port") or self.container_port is None:
             logger.warning("No container_port set, nothing to free up")
@@ -537,86 +568,85 @@ class DockerEnvironment(Environment):
             f"Checking for processes inside container using port {self.container_port}"
         )
 
-        try:
-            # Try multiple methods to find and kill processes using the port
+        # Try multiple methods to find and kill processes using the port
 
-            # Method 1: Try lsof (most reliable if available)
-            result = self.execute(
-                f"lsof -ti :{self.container_port} -sTCP:LISTEN 2>/dev/null"
-            )
+        # Method 1: Try lsof (most reliable if available)
+        result = self.execute(
+            f"lsof -ti :{self.container_port} -sTCP:LISTEN 2>/dev/null"
+        )
 
-            if result.returncode == 0 and result.stdout.strip():
-                # Found processes using the port with lsof
-                pids = [
-                    p.strip() for p in result.stdout.strip().split("\n") if p.strip()
-                ]
-                logger.info(
-                    f"Found {len(pids)} process(es) using port {self.container_port} (lsof): {pids}"
-                )
-
-                return self._kill_pids(pids)
-
-            # Method 2: Try fuser
-            fuser_result = self.execute(f"fuser {self.container_port}/tcp 2>/dev/null")
-
-            if fuser_result.returncode == 0 and fuser_result.stdout.strip():
-                # fuser outputs PIDs with trailing characters, extract just the numbers
-                pids = [
-                    p.strip()
-                    for p in fuser_result.stdout.strip().split()
-                    if p.strip().isdigit()
-                ]
-                if pids:
-                    logger.info(
-                        f"Found {len(pids)} process(es) using port {self.container_port} (fuser): {pids}"
-                    )
-                    return self._kill_pids(pids)
-
-            # Method 3: Parse /proc/net/tcp (works without any tools)
-            # Convert port to hex (network byte order)
-            port_hex = f"{self.container_port:04X}"
-
-            # Get all listening sockets on this port
-            tcp_result = self.execute(
-                f"grep ':{port_hex} ' /proc/net/tcp | grep ' 0A ' | awk '{{print $10}}' | sort -u"
-            )
-
-            if tcp_result.returncode == 0 and tcp_result.stdout.strip():
-                # Found inodes, now find PIDs
-                inodes = [
-                    i.strip()
-                    for i in tcp_result.stdout.strip().split("\n")
-                    if i.strip()
-                ]
-                pids = []
-
-                for inode in inodes:
-                    # Find which process owns this inode
-                    pid_result = self.execute(
-                        f"find /proc/*/fd -lname 'socket:\\[{inode}\\]' 2>/dev/null | "
-                        f"head -1 | cut -d/ -f3"
-                    )
-                    if pid_result.returncode == 0 and pid_result.stdout.strip():
-                        pid = pid_result.stdout.strip()
-                        if pid.isdigit():
-                            pids.append(pid)
-
-                if pids:
-                    logger.info(
-                        f"Found {len(pids)} process(es) using port {self.container_port} (/proc): {pids}"
-                    )
-                    return self._kill_pids(pids)
-
+        if result.returncode == 0 and result.stdout.strip():
+            # Found processes using the port with lsof
+            pids = [
+                p.strip() for p in result.stdout.strip().split("\n") if p.strip()
+            ]
             logger.info(
-                f"No processes found inside container using port {self.container_port}"
+                f"Found {len(pids)} process(es) using port {self.container_port} (lsof): {pids}"
             )
-            return False
 
-        except Exception as e:
-            logger.error(
-                f"Error checking port {self.container_port} inside container: {e}"
-            )
-            return False
+            killed = self._kill_pids(pids)
+            self._await_port_released()
+            return killed
+
+        # Method 2: Try fuser
+        fuser_result = self.execute(f"fuser {self.container_port}/tcp 2>/dev/null")
+
+        if fuser_result.returncode == 0 and fuser_result.stdout.strip():
+            # fuser outputs PIDs with trailing characters, extract just the numbers
+            pids = [
+                p.strip()
+                for p in fuser_result.stdout.strip().split()
+                if p.strip().isdigit()
+            ]
+            if pids:
+                logger.info(
+                    f"Found {len(pids)} process(es) using port {self.container_port} (fuser): {pids}"
+                )
+                killed = self._kill_pids(pids)
+                self._await_port_released()
+                return killed
+
+        # Method 3: Parse /proc/net/tcp (works without any tools)
+        # Convert port to hex (network byte order)
+        port_hex = f"{self.container_port:04X}"
+
+        # Get all listening sockets on this port
+        tcp_result = self.execute(
+            f"grep ':{port_hex} ' /proc/net/tcp | grep ' 0A ' | awk '{{print $10}}' | sort -u"
+        )
+
+        if tcp_result.returncode == 0 and tcp_result.stdout.strip():
+            # Found inodes, now find PIDs
+            inodes = [
+                i.strip()
+                for i in tcp_result.stdout.strip().split("\n")
+                if i.strip()
+            ]
+            pids = []
+
+            for inode in inodes:
+                # Find which process owns this inode
+                pid_result = self.execute(
+                    f"find /proc/*/fd -lname 'socket:\\[{inode}\\]' 2>/dev/null | "
+                    f"head -1 | cut -d/ -f3"
+                )
+                if pid_result.returncode == 0 and pid_result.stdout.strip():
+                    pid = pid_result.stdout.strip()
+                    if pid.isdigit():
+                        pids.append(pid)
+
+            if pids:
+                logger.info(
+                    f"Found {len(pids)} process(es) using port {self.container_port} (/proc): {pids}"
+                )
+                killed = self._kill_pids(pids)
+                self._await_port_released()
+                return killed
+
+        logger.info(
+            f"No processes found inside container using port {self.container_port}"
+        )
+        return False
 
     def _kill_pids(self, pids: List[str]) -> bool:
         """Kill a list of PIDs inside the container.
@@ -647,3 +677,24 @@ class DockerEnvironment(Environment):
                 logger.warning(f"Error killing process {pid}: {e}")
 
         return killed_count > 0
+
+    def _await_port_released(self, timeout: float = 10.0) -> None:
+        """Block until the container port has no LISTEN socket, or raise RuntimeError.
+
+        The kernel frees the socket some time after `kill -9`. Until then the old server
+        would answer the next turn's tests.
+        """
+        port_hex = f"{self.container_port:04X}"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            check = self.execute(
+                f"grep ':{port_hex} ' /proc/net/tcp 2>/dev/null | grep -c ' 0A '"
+            )
+            count = check.stdout.strip() if check.returncode == 0 else ""
+            if count in ("", "0"):
+                return
+            time.sleep(0.5)
+        raise RuntimeError(
+            f"Container port {self.container_port} still has a LISTEN socket "
+            f"{timeout}s after kill; refusing to start a new server over a stale one."
+        )

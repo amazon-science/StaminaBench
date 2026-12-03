@@ -142,5 +142,5 @@ results/
 benchmarks/restful_server_generation/.llm_agent/
 all_error_messages.txt
 
-# Large data archives — distributed via GitHub release assets, not git
+# Large data archives. They are attached to the GitHub release v0.1.0, not committed.
 data/*.zip

@@ -1,7 +1,7 @@
 """Change specification and dependency model"""
 
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Tuple, Optional, Literal, Sequence
+from typing import Dict, List, Tuple, Optional, Literal, Sequence, Union
 from abc import ABC, abstractmethod
 from ..ir.model import IR, EntityDef, FieldDef, AnalyticsEndpoint, TypeRef, RefType, ListType, ScopeAll, ScopeEntity, EnumType
 
@@ -26,6 +26,74 @@ def _action_field_types(ir: IR, entity_name: str) -> Dict[str, str]:
         for name, f in entity.fields.items()
         if isinstance(f.type, str)
     }
+
+
+def _net_increment_per_field(action) -> Dict[str, "Union[int, float]"]:
+    """Sum the IncrementField amounts an action applies to each same-entity field."""
+    from ..ir.action_model import IncrementField
+
+    net: Dict[str, "Union[int, float]"] = {}
+    for eff in action.effects:
+        if isinstance(eff, IncrementField):
+            net[eff.field_name] = net.get(eff.field_name, 0) + eff.amount
+    return net
+
+
+def _tighten_bounds_for_increment(fmin, fmax, amount, is_float=False):
+    """Shrink (min, max) to the seed range that leaves room for an increment of `amount`.
+
+    Float fields get an extra 0.01 margin against float drift, matching
+    `_increment_headroom_value` in test_model.py.
+    """
+    margin = 0.01 if is_float else 0
+    if amount and amount > 0 and fmax is not None:
+        fmax = fmax - amount - margin
+    elif amount and amount < 0 and fmin is not None:
+        fmin = fmin - amount + margin
+    return fmin, fmax
+
+
+def _action_field_constraints(ir: IR, entity_name: str, action=None) -> Dict[str, tuple]:
+    """Map "this.<field>" -> (minimum, maximum) for an entity's numeric fields.
+
+    When `action` is given, the bounds of each field it increments are tightened by the
+    net increment.
+    """
+    entity = ir.entities.get(entity_name)
+    if entity is None:
+        return {}
+    net = _net_increment_per_field(action) if action is not None else {}
+    out = {}
+    for name, f in entity.fields.items():
+        if isinstance(f.type, str) and f.type in ("int", "float"):
+            fmin, fmax = _tighten_bounds_for_increment(
+                f.minimum, f.maximum, net.get(name), is_float=(f.type == "float")
+            )
+            if fmin is not None or fmax is not None:
+                out[f"this.{name}"] = (fmin, fmax)
+    return out
+
+
+def _action_anyall_field_constraints(ir: IR, entity_name: str) -> Dict[tuple, tuple]:
+    """Map (list_field, "this.<sub_field>") -> (min, max) for entities referenced by list fields.
+
+    The key format matches the AnyAll sub-bounds in conditions_satisfiable.
+    """
+    entity = ir.entities.get(entity_name)
+    if entity is None:
+        return {}
+    out = {}
+    for lf_name, lf in entity.fields.items():
+        if not (isinstance(lf.type, ListType) and isinstance(lf.type.of, RefType)):
+            continue
+        ref_entity = ir.entities.get(lf.type.of.entity)
+        if ref_entity is None:
+            continue
+        for sub_name, sub_f in ref_entity.fields.items():
+            if isinstance(sub_f.type, str) and sub_f.type in ("int", "float"):
+                if sub_f.minimum is not None or sub_f.maximum is not None:
+                    out[(lf_name, f"this.{sub_name}")] = (sub_f.minimum, sub_f.maximum)
+    return out
 
 
 def extract_field_from_expression(expr: str) -> Optional[str]:
@@ -215,6 +283,15 @@ class AddEntity(ChangeSpec):
         )
 
     def apply(self, ir: IR, dep_graph) -> ApplyResult:
+        # Enum names are entity-prefixed. Lesson and LessonFeedback can both derive
+        # LessonFeedbackStatus. Overwriting it would break the existing entity's fields.
+        collisions = sorted(set(self.new_enums) & set(ir.enums))
+        if collisions:
+            raise ValueError(
+                f"AddEntity '{self.entity.name}' brings enum(s) {collisions} that already "
+                f"exist and belong to other entities"
+            )
+
         new_entities = dict(ir.entities)
         new_entities[self.entity.name] = self.entity
 
@@ -593,15 +670,23 @@ class RenameEntity(ChangeSpec):
             for field_def in (renamed_entity.fields.values() if renamed_entity else ())
             if isinstance(field_def.type, str) and field_def.type in new_enums
         }
+        # An enum whose derived name already belongs to another enum keeps its old name.
+        # A name that this same rename vacates does not count as taken.
+        renamable = {
+            enum_name for enum_name in owned_enums
+            if enum_name.startswith(self.old_name) and len(enum_name) > len(self.old_name)
+        }
         enum_rename_map = {}  # old_enum_name -> new_enum_name
-        for enum_name in owned_enums:
-            if enum_name.startswith(self.old_name) and len(enum_name) > len(self.old_name):
-                suffix = enum_name[len(self.old_name):]
-                new_enum_name = f"{self.new_name}{suffix}"
-                enum_rename_map[enum_name] = new_enum_name
-                enum_def = new_enums.pop(enum_name)
-                from ..ir.model import EnumType
-                new_enums[new_enum_name] = EnumType(name=new_enum_name, values=enum_def.values)
+        for enum_name in renamable:
+            new_enum_name = f"{self.new_name}{enum_name[len(self.old_name):]}"
+            if new_enum_name in ir.enums and new_enum_name not in renamable:
+                continue
+            enum_rename_map[enum_name] = new_enum_name
+
+        from ..ir.model import EnumType
+        for old_enum_name, new_enum_name in enum_rename_map.items():
+            enum_def = new_enums.pop(old_enum_name)
+            new_enums[new_enum_name] = EnumType(name=new_enum_name, values=enum_def.values)
 
         # Update field types that reference renamed enums (in all entities)
         if enum_rename_map:
@@ -1444,13 +1529,45 @@ class ChangeValueConstraint(ChangeSpec):
         # discard on ValueError and re-sample) rather than emit an impossible scenario.
         self._reject_if_breaks_effects(ir, new_field_def)
 
+        self._reject_if_breaks_guards(ir, new_field_def)
+
         return ApplyResult(new_ir=new_ir)
+
+    def _reject_if_breaks_guards(self, ir: IR, new_field_def) -> None:
+        """Raise ValueError if the new bounds make an existing guard on this field unsatisfiable."""
+        from ..ir.action_model import conditions_satisfiable
+
+        if new_field_def.type not in ("int", "float"):
+            return
+        if new_field_def.minimum is None and new_field_def.maximum is None:
+            return
+
+        field_key = f"this.{self.field_name}"
+        types = {field_key: new_field_def.type}
+        for action in ir.actions.values():
+            if action.entity != self.entity_name:
+                continue
+            if not action.conditions:
+                continue
+            # The action's own increments shrink the range a guard-satisfying seed may use.
+            amount = _net_increment_per_field(action).get(self.field_name)
+            fmin, fmax = _tighten_bounds_for_increment(
+                new_field_def.minimum, new_field_def.maximum, amount,
+                is_float=(new_field_def.type == "float"),
+            )
+            constraints = {field_key: (fmin, fmax)}
+            if not conditions_satisfiable(action.conditions, types, constraints):
+                raise ValueError(
+                    f"Changing bounds on {self.entity_name}.{self.field_name} to "
+                    f"[{new_field_def.minimum}, {new_field_def.maximum}] makes an existing "
+                    f"guard on action '{action.name}' unsatisfiable (happy path can't be seeded)."
+                )
 
     def _reject_if_breaks_effects(self, ir: IR, new_field_def) -> None:
         """Raise ValueError if the new numeric bounds break an effect on this field."""
         from ..ir.action_model import (
-            SetField, IncrementField, ArithExpr, Literal,
-            CrossEntityEffect, ForEachEffect, clamp_increment_amount,
+            SetField, IncrementField, CrossEntityEffect, ForEachEffect,
+            group_cross_entity_effects, composed_effects_feasible,
         )
 
         if new_field_def.type not in ("int", "float"):
@@ -1461,40 +1578,29 @@ class ChangeValueConstraint(ChangeSpec):
         if lo is None and hi is None:
             return  # no bounds to violate
 
-        def _check(effect) -> None:
-            if effect.field_name != self.field_name:
+        def _check(chain, action) -> None:
+            if composed_effects_feasible(chain, new_field_def):
                 return
-            if isinstance(effect, SetField):
-                # ArithExpr results vary with input and are intentionally unguarded.
-                if isinstance(effect.value, ArithExpr):
-                    return
-                if isinstance(effect.value, Literal) and isinstance(effect.value.value, (int, float)):
-                    val = effect.value.value
-                    if (lo is not None and val < lo) or (hi is not None and val > hi):
-                        raise ValueError(
-                            f"Tightening bounds on {self.entity_name}.{self.field_name} "
-                            f"to [{lo}, {hi}] would make the SetField effect value {val} "
-                            f"out of range (action would 409 on its happy path)."
-                        )
-            elif isinstance(effect, IncrementField):
-                # The happy path seeds a value in [min or 0, max or lo+1000] and clamps
-                # the amount to that span. If the amount no longer fits the new span,
-                # no starting value leaves room and the happy path can't pass.
-                if clamp_increment_amount(effect.amount, new_field_def) != effect.amount:
-                    raise ValueError(
-                        f"Tightening bounds on {self.entity_name}.{self.field_name} "
-                        f"to [{lo}, {hi}] leaves no headroom for the IncrementField "
-                        f"amount {effect.amount} (action would 409 on its happy path)."
-                    )
+            raise ValueError(
+                f"Tightening bounds on {self.entity_name}.{self.field_name} to [{lo}, {hi}] "
+                f"leaves no starting value for the effects action '{action.name}' applies to "
+                f"it (the action would 409 on its happy path)."
+            )
 
         for action in ir.actions.values():
-            for effect in action.effects:
-                if isinstance(effect, (SetField, IncrementField)):
-                    if action.entity == self.entity_name:
-                        _check(effect)
-                elif isinstance(effect, (CrossEntityEffect, ForEachEffect)):
-                    if effect.ref_entity == self.entity_name:
-                        _check(effect.effect)
+            if action.entity == self.entity_name:
+                same_entity_chain = [
+                    e for e in action.effects
+                    if isinstance(e, (SetField, IncrementField))
+                    and e.field_name == self.field_name
+                ]
+                if same_entity_chain:
+                    _check(same_entity_chain, action)
+            for group_effects in group_cross_entity_effects(action.effects).values():
+                representative = group_effects[0]
+                if (representative.ref_entity == self.entity_name
+                        and representative.effect.field_name == self.field_name):
+                    _check([e.effect for e in group_effects], action)
 
 
 # -----------------------
@@ -1650,8 +1756,16 @@ class AddAction(ChangeSpec):
         )
 
     def apply(self, ir: IR, dep_graph) -> ApplyResult:
+        from ..ir.action_model import action_effects_feasible
+
         new_actions = dict(ir.actions)
         key = f"{self.action.entity}.{self.action.name}"
+        if not action_effects_feasible(self.action, ir.entities):
+            raise ValueError(
+                f"Action {key} applies effects whose composed value falls outside a "
+                f"target field's bounds for every starting value (the action would 409 "
+                f"on its happy path)."
+            )
         new_actions[key] = self.action
         new_ir = replace(ir, actions=new_actions)
         return ApplyResult(new_ir=new_ir)
@@ -1731,7 +1845,7 @@ class AddConditionToAction(ChangeSpec):
         key = f"{self.entity_name}.{self.action_name}"
         action = new_actions[key]
         new_conditions = tuple(action.conditions) + (self.condition,)
-        if not conditions_satisfiable(new_conditions, _action_field_types(ir, self.entity_name)):
+        if not conditions_satisfiable(new_conditions, _action_field_types(ir, self.entity_name), _action_field_constraints(ir, self.entity_name, action), _action_anyall_field_constraints(ir, self.entity_name)):
             raise ValueError(
                 f"Adding condition to {key} would create contradictory guards "
                 f"(unsatisfiable). Existing: {len(action.conditions)} conditions, "
@@ -1846,7 +1960,7 @@ class ModifyCondition(ChangeSpec):
         )
         conditions[self.condition_index] = self.new_condition
         new_conditions = tuple(conditions)
-        if not conditions_satisfiable(new_conditions, _action_field_types(ir, self.entity_name)):
+        if not conditions_satisfiable(new_conditions, _action_field_types(ir, self.entity_name), _action_field_constraints(ir, self.entity_name, action), _action_anyall_field_constraints(ir, self.entity_name)):
             raise ValueError(
                 f"Modifying condition on {key} would create contradictory guards "
                 f"(unsatisfiable). Conditions after modification: {len(new_conditions)} conditions"
@@ -1888,11 +2002,36 @@ class AddEffect(ChangeSpec):
         )
 
     def apply(self, ir: IR, dep_graph) -> ApplyResult:
+        from ..ir.action_model import conditions_satisfiable, action_effects_feasible
         new_actions = dict(ir.actions)
         key = f"{self.entity_name}.{self.action_name}"
         action = new_actions[key]
         new_effects = tuple(action.effects) + (self.effect,)
-        new_actions[key] = replace(action, effects=new_effects)
+        new_action = replace(action, effects=new_effects)
+
+        # The new effect composes with the existing effects on its target field.
+        if not action_effects_feasible(new_action, ir.entities):
+            raise ValueError(
+                f"Adding effect to {key} makes a target field's composed effect value "
+                f"fall outside its bounds for every starting value (the action would 409 "
+                f"on its happy path)."
+            )
+
+        # A new increment also shrinks the range in which the existing guards can hold.
+        if action.conditions:
+            if not conditions_satisfiable(
+                action.conditions,
+                _action_field_types(ir, self.entity_name),
+                _action_field_constraints(ir, self.entity_name, new_action),
+                _action_anyall_field_constraints(ir, self.entity_name),
+            ):
+                raise ValueError(
+                    f"Adding effect to {key} leaves no headroom for an existing guard "
+                    f"(the increment would push a guard-satisfied value out of bounds "
+                    f"and 409 the happy path)."
+                )
+
+        new_actions[key] = new_action
         new_ir = replace(ir, actions=new_actions)
         return ApplyResult(new_ir=new_ir)
 
@@ -1939,11 +2078,18 @@ class RemoveEffect(ChangeSpec):
         key = f"{self.entity_name}.{self.action_name}"
         action = new_actions[key]
         effects = list(action.effects)
-        # Remove first matching effect by content equality
+        # This loop removes the first matching effect by content equality.
         for i, e in enumerate(effects):
             if e == self.effect:
                 effects.pop(i)
                 break
+        else:
+            # The change description promises this removal. A missing effect means it went
+            # stale, e.g. an earlier change in the same bundle rebuilt it.
+            raise ValueError(
+                f"RemoveEffect on {key} found no effect equal to {self.effect!r}; "
+                f"current effects: {list(action.effects)!r}"
+            )
         new_actions[key] = replace(action, effects=tuple(effects))
         new_ir = replace(ir, actions=new_actions)
         return ApplyResult(new_ir=new_ir)

@@ -160,6 +160,23 @@ def parse_test_results(test_output: str) -> Tuple[str, str]:
     return status, details
 
 
+# The summary keys that can hold each token count. Agents use two names for the cache counts.
+TOKEN_COUNT_KEYS = {
+    "input_tokens": ["input_tokens"],
+    "output_tokens": ["output_tokens"],
+    "cache_read_tokens": ["cache_read_tokens", "cache_read_input_tokens"],
+    "cache_write_tokens": ["cache_write_tokens", "cache_creation_input_tokens"],
+    "total_tokens": ["total_tokens"],
+}
+
+
+def _token_count(value) -> int:
+    """Return a token count stored as one number or as a dict of counts per model."""
+    if isinstance(value, dict):
+        return sum(value.values())
+    return value
+
+
 def extract_cost_data(trajectory_file: Path) -> Dict:
     """Extract cost and token usage data from trajectory.json
 
@@ -188,41 +205,15 @@ def extract_cost_data(trajectory_file: Path) -> Dict:
         cost_data = summary.get("cost", {})
         if cost_data and isinstance(cost_data, dict) and len(cost_data) > 0:
             result["has_cost_data"] = True
-            result["input_tokens"] = 0
-            result["output_tokens"] = 0
-            result["cache_read_tokens"] = 0
-            result["cache_write_tokens"] = 0
-            result["total_tokens"] = 0
             result["total_cost"] = cost_data.get("total_cost", 0)
-
-            # Aggregate across all models
-            for token_type in ["input_tokens", "output_tokens", "cache_read_input_tokens",
-                               "cache_creation_input_tokens", "total_tokens"]:
-                token_dict = cost_data.get(token_type, {})
-                if isinstance(token_dict, dict):
-                    # Per-model breakdown - sum across models
-                    token_sum = sum(token_dict.values())
-                    if token_type == "input_tokens":
-                        result["input_tokens"] = token_sum
-                    elif token_type == "output_tokens":
-                        result["output_tokens"] = token_sum
-                    elif token_type == "cache_read_input_tokens":
-                        result["cache_read_tokens"] = token_sum
-                    elif token_type == "cache_creation_input_tokens":
-                        result["cache_write_tokens"] = token_sum
-                    elif token_type == "total_tokens":
-                        result["total_tokens"] = token_sum
-                elif isinstance(token_dict, (int, float)):
-                    # Legacy format - single value
-                    if token_type == "total_tokens":
-                        result["total_tokens"] = token_dict
+            for field, keys in TOKEN_COUNT_KEYS.items():
+                values = [cost_data[key] for key in keys if key in cost_data]
+                result[field] = _token_count(values[0]) if values else 0
 
     except (json.JSONDecodeError, IOError):
         pass
 
     return result
-
-
 
 
 def calculate_turns_before_first_test_failure(

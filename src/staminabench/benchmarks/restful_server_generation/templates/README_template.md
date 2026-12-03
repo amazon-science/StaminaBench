@@ -67,11 +67,39 @@ Constraints:
     entities doesn't meet a requirement, or any/all items in a list
     don't satisfy a sub-condition). This is distinct from 400: the
     state transition is allowed, but additional preconditions are not met.
+  * 409 — applying the action's effects would push a numeric field
+    outside its declared min/max range. This applies to EVERY numeric
+    effect uniformly: an INCREMENT of a numeric field (e.g. "increments X
+    by N"), a SET of a field to a LITERAL constant (e.g. "sets X to 5"),
+    and a SET of a field to a COMPUTED EXPRESSION referencing entity fields
+    (e.g. "sets X to this.Y - 1" or "sets X to this.a * this.b"). Before
+    committing any such effect, compute the resulting value and check it
+    against that field's minimum/maximum; if it would violate a bound — on
+    the acted-upon entity, on a cross-entity field update of a referenced
+    entity, or in a for-each effect over list-referenced entities — reject
+    the whole action with 409 and apply NO changes (no field updates and no
+    enum transition; the entity and all referenced entities are left
+    unchanged).
+    When a computed-expression set targets an INTEGER field, truncate the
+    result toward zero with int() before storing and before the bounds
+    check (e.g. this.price * 1.08 = 10.8 is stored as 10).
+    When several effects target the SAME field of the SAME entity — including
+    two effects reaching the same referenced entity through the same reference
+    field — apply them in the order listed and bounds-check the single final
+    value, not each effect separately. So "sets X to 8" followed by
+    "increments X by 1" stores 9 and is checked as 9.
+    Every `this.field` inside a computed expression reads the field's value as it
+    was BEFORE the action ran, never a value another effect of the same action
+    assigned. So if an action both "sets budget to 5000" and "sets reserve to
+    this.budget * 0.1", the reserve is computed from the incoming budget, not
+    from 5000. Effects on DIFFERENT fields are therefore independent of each
+    other's order; only effects on the SAME field chain, as described above.
   * 200 — success. Apply all effects listed in the spec (field updates,
     increments, cross-entity field updates on referenced entities, and
     for-each effects on list-referenced entities), update the enum field
     to the target value, and return the updated entity.
-  These status codes must be checked in order: 404, then 400, then 409;
+  These status codes must be checked in order: 404, then 400, then 409
+  (guard conditions and effect-constraint violations both being 409);
 Notation used in conditions and effects:
 - `this.field_name` refers to a field on the current entity being acted upon
   (e.g., `this.total > 0` means the entity's `total` field must be greater than 0)

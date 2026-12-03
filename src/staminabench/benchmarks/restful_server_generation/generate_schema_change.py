@@ -14,6 +14,7 @@ from staminabench.benchmarks.restful_server_generation.schema_gen.changes.genera
 from staminabench.benchmarks.restful_server_generation.schema_gen.changes.applier import ChangeApplier
 from staminabench.benchmarks.restful_server_generation.schema_gen.changes.model import ChangeSpec
 from staminabench.benchmarks.restful_server_generation.schema_gen.schemagen.yaml_export import ir_to_yaml_dict
+from staminabench.benchmarks.restful_server_generation.schema_gen.schemagen.yaml_load import load_schema_yaml
 from staminabench.benchmarks.restful_server_generation.schema_gen.codegen.test_generator import generate_standalone_tests
 
 
@@ -55,9 +56,7 @@ def generate_schema_changes(
     """
     # Load schema based on input type
     if isinstance(schema, str):
-        with open(schema, "r") as f:
-            yaml_data = yaml.safe_load(f)
-        ir = build_ir(yaml_data)
+        ir = build_ir(load_schema_yaml(schema))
     elif isinstance(schema, dict):
         ir = build_ir(schema)
     elif isinstance(schema, IR):

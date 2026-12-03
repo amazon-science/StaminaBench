@@ -1,0 +1,76 @@
+"""Helpers for the elevator_sim tests: specs with chosen features, hand-written workloads and smoke checks."""
+
+import random
+from typing import Dict, List, Optional
+
+from staminabench.benchmarks.elevator_sim.changes import add_feature_step, apply_all, param_steps, telling_workload
+from staminabench.benchmarks.elevator_sim.describe import describe_spec
+from staminabench.benchmarks.elevator_sim.engine import run_workload
+from staminabench.benchmarks.elevator_sim.features import BY_NAME
+from staminabench.benchmarks.elevator_sim.sampling import sample_initial_spec
+from staminabench.benchmarks.elevator_sim.sessions import generate_workload
+from staminabench.benchmarks.elevator_sim.spec import ElevatorSpec
+
+
+def spec_of(floors: int = 8, cars: int = 2, starts=(0, 0, 0), capacity: int = 4, travel: int = 1, dwell: int = 1,
+            policy: str = "NEAREST", assign_first: bool = True, ties: str = "ORDER", keep: bool = False,
+            stop_any: bool = False, features: Optional[Dict[str, Dict]] = None) -> ElevatorSpec:
+    spec = ElevatorSpec("Oak Tower", floors, cars, tuple(starts), capacity, travel, dwell, policy, assign_first,
+                        ties, keep, stop_any)
+    for name, params in (features or {}).items():
+        spec = spec.with_feature(name, params)
+    return spec
+
+
+def run(spec: ElevatorSpec, workload: str) -> List[str]:
+    return run_workload(spec.to_dict(), [line.strip() for line in workload.strip().splitlines()])
+
+
+def with_features(spec: ElevatorSpec, names: List[str], rnd: random.Random) -> ElevatorSpec:
+    """`spec` with the features `names` and their requirements, each with sampled parameters, added in registry
+    order."""
+    wanted = set()
+
+    def need(name):
+        if name not in wanted:
+            wanted.add(name)
+            for r in BY_NAME[name].REQUIRES:
+                need(r)
+    for name in names:
+        need(name)
+    for name in BY_NAME:
+        if name in wanted and not spec.has(name):
+            spec = apply_all(spec, [add_feature_step(spec, name, rnd)])
+    return spec
+
+
+def smoke(names: List[str], n_specs: int = 20, n_workloads: int = 15, seed: int = 0) -> None:
+    """Random specs with the features `names` (and their requirements): every workload runs and every text renders.
+    Raises on any error."""
+    rnd = random.Random(seed)
+    for _ in range(n_specs):
+        spec = with_features(sample_initial_spec(rnd), names, rnd)
+        describe_spec(spec)
+        for _ in range(n_workloads):
+            focus = (rnd.choice(names),) if names and rnd.random() < 0.7 else ()
+            run_workload(spec.to_dict(), generate_workload(spec, rnd, focus))
+
+
+def witnessed_changes(name: str, n_specs: int = 10, seed: int = 0) -> Dict[str, int]:
+    """For specs with feature `name` added: how often the step that adds it and each of its parameter changes has a
+    witness, by step kind and summary."""
+    rnd = random.Random(seed)
+    found: Dict[str, int] = {}
+    for _ in range(n_specs):
+        spec = with_features(sample_initial_spec(rnd), list(BY_NAME[name].REQUIRES), rnd)
+        step = add_feature_step(spec, name, rnd)
+        after = apply_all(spec, [step])
+        if telling_workload(after, spec, step.focus, rnd) is not None:
+            found["add"] = found.get("add", 0) + 1
+        for s in param_steps(after, rnd):
+            if name not in s.entities:
+                continue
+            key = s.summary.split(" now ")[0]
+            if telling_workload(s.patch(after), after, s.focus, rnd) is not None:
+                found[key] = found.get(key, 0) + 1
+    return found

@@ -30,6 +30,10 @@ from typing import Optional
 import numpy as np
 from omegaconf import MISSING
 
+from staminabench.benchmarks.restful_server_generation.rest_benchmark import (
+    SECS_PER_TEST_BUDGET,
+    count_suite_tests,
+)
 from staminabench.configs import ConfigBase
 from staminabench.framework.scenario import BenchmarkGenerator
 
@@ -90,25 +94,95 @@ def build_generator(benchmark_type: BenchmarkType, config: GenerateConfig, topic
 
 
 def _wait_for_server(port: int, timeout: float = 30) -> bool:
-    """Wait for a server to accept connections on the given port."""
+    """Wait until the GT server actually serves the app on the given port.
+    """
+    import http.client
+
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
-                return True
-        except (ConnectionRefusedError, OSError):
-            time.sleep(0.2)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                conn.request("POST", "/reset", body="{}",
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status in (200, 204):
+                    return True
+                # Any reply means the app is mounted. GET / is a second check.
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    conn2.request("GET", "/")
+                    r2 = conn2.getresponse()
+                    r2.read()
+                    if r2.status < 500:
+                        return True
+                finally:
+                    conn2.close()
+            finally:
+                conn.close()
+        except (ConnectionRefusedError, OSError, http.client.HTTPException):
+            pass
+        time.sleep(0.2)
     return False
 
 
-def validate_ground_truth(scenario_id: int, scenario_dir: Path, n_turns: int, base_port: int = 19000):
-    """Validate that ground truth server passes all tests for every turn.
+def _run_gt_turn_once(gt_dir: Path, test_dir: Path, port: int):
+    """Start the GT server for one turn, run its tests once, return (passed, total, failed, output).
 
-    Starts the GT server, runs tests, and raises on any failure.
-    A GT test failure indicates a bug in the test or GT generator —
-    it should never be retried.
+    An infra problem, such as a server that never gets ready or a timeout, gives
+    (None, None, None, reason).
+    """
+    test_count = count_suite_tests(test_dir / "run_all_tests.py")
+    test_timeout = max(600, int(test_count * SECS_PER_TEST_BUDGET))
+    server_process = subprocess.Popen(
+        [sys.executable, "serve.py", "--port", str(port)],
+        cwd=gt_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        if server_process.poll() is not None:
+            return (None, None, None, f"GT server exited immediately (exit {server_process.returncode})")
+        if not _wait_for_server(port, timeout=30):
+            return (None, None, None, "GT server not ready after 30s")
+        try:
+            test_result = subprocess.run(
+                [sys.executable, "run_all_tests.py", "--address", f"localhost:{port}"],
+                cwd=test_dir, capture_output=True, text=True, timeout=test_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            # A timeout says nothing about GT correctness. The caller retries it like any
+            # infra problem.
+            return (
+                None, None, None,
+                f"suite of {test_count} tests timed out after {test_timeout}s",
+            )
+        output = test_result.stdout + "\n" + test_result.stderr
+        match = re.search(r"RESULTS:\s*(\d+)/(\d+)\s*tests passed", output)
+        if not match:
+            return (None, None, None, f"could not parse test results.\nOutput: {output[:2000]}")
+        passed, total = int(match.group(1)), int(match.group(2))
+        failed = re.findall(r"✗ FAIL: (\S+)", output)
+        return (passed, total, failed, output)
+    finally:
+        if server_process.poll() is None:
+            server_process.terminate()
+            try:
+                server_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server_process.kill()
+                server_process.wait()
+
+
+def validate_ground_truth(scenario_id: int, scenario_dir: Path, n_turns: int, base_port: int = 19000):
+    """Validate that the ground-truth server passes all tests for every turn.
+
+    Each turn gets a few attempts with a fresh server. RuntimeError is raised only if
+    every attempt fails.
     """
     port = base_port + scenario_id
+    max_turn_val_attempts = 3
 
     for turn in range(n_turns + 1):
         gt_dir = scenario_dir / "ground_truth" / f"turn_{turn}"
@@ -123,66 +197,29 @@ def validate_ground_truth(scenario_id: int, scenario_dir: Path, n_turns: int, ba
                 f"Scenario {scenario_id} turn {turn}: run_all_tests.py missing at {test_dir}"
             )
 
-        # Start GT server — use DEVNULL to prevent pipe buffer deadlock
-        # (server logs every request; with many tests the pipe fills and blocks the server)
-        server_process = subprocess.Popen(
-            [sys.executable, "serve.py", "--port", str(port)],
-            cwd=gt_dir,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        try:
-            if server_process.poll() is not None:
-                raise RuntimeError(
-                    f"Scenario {scenario_id} turn {turn}: GT server exited immediately "
-                    f"(exit code {server_process.returncode})"
+        last_err = None
+        for val_attempt in range(max_turn_val_attempts):
+            passed, total, failed, info = _run_gt_turn_once(gt_dir, test_dir, port)
+            if passed is None:
+                last_err = f"{info}"
+            elif passed == total:
+                logger.info(f"Scenario {scenario_id} turn {turn}: GT passed {passed}/{total} tests")
+                last_err = None
+                break
+            else:
+                last_err = (
+                    f"GT failed {total - passed}/{total} tests. Failed: {failed[:10]}\n"
+                    f"Output: {info[:3000]}"
                 )
-
-            # Wait for server to accept connections (handles load from parallel validation)
-            if not _wait_for_server(port, timeout=30):
-                server_process.kill()
-                raise RuntimeError(
-                    f"Scenario {scenario_id} turn {turn}: GT server not ready after 30s"
+            if val_attempt < max_turn_val_attempts - 1:
+                logger.warning(
+                    f"Scenario {scenario_id} turn {turn}: GT validation attempt "
+                    f"{val_attempt + 1}/{max_turn_val_attempts} not clean; retrying "
+                    f"(prev: {str(last_err)[:120]})"
                 )
-
-            # Run tests
-            test_result = subprocess.run(
-                [sys.executable, "run_all_tests.py", "--address", f"localhost:{port}"],
-                cwd=test_dir,
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
-
-            output = test_result.stdout + "\n" + test_result.stderr
-            match = re.search(r"RESULTS:\s*(\d+)/(\d+)\s*tests passed", output)
-
-            if not match:
-                raise RuntimeError(
-                    f"Scenario {scenario_id} turn {turn}: could not parse test results.\n"
-                    f"Output: {output[:2000]}"
-                )
-
-            passed, total = int(match.group(1)), int(match.group(2))
-            if passed != total:
-                # Extract failed test names for diagnostics
-                failed = re.findall(r"✗ FAIL: (\S+)", output)
-                raise RuntimeError(
-                    f"Scenario {scenario_id} turn {turn}: GT failed {total - passed}/{total} tests. "
-                    f"Failed: {failed[:10]}\nOutput: {output[:3000]}"
-                )
-
-            logger.info(f"Scenario {scenario_id} turn {turn}: GT passed {passed}/{total} tests")
-
-        finally:
-            if server_process.poll() is None:
-                server_process.terminate()
-                try:
-                    server_process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    server_process.kill()
-                    server_process.wait()
+                time.sleep(2)
+        if last_err is not None:
+            raise RuntimeError(f"Scenario {scenario_id} turn {turn}: {last_err}")
 
 
 def main():

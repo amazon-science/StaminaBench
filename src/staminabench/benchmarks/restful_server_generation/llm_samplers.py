@@ -579,7 +579,10 @@ def change_item_to_change_spec(item: ChangeItem, current_ir: IR) -> Optional[Cha
                 return None
             if analytics.entity_name not in current_ir.entities:
                 return None
-            if analytics.operation != "count" and analytics.field_name:
+            if analytics.operation != "count":
+                # Only count aggregates the whole entity. Every other operation needs a field.
+                if not analytics.field_name:
+                    return None
                 entity = current_ir.entities[analytics.entity_name]
                 if analytics.field_name not in entity.fields:
                     return None
@@ -840,6 +843,10 @@ def change_item_to_change_spec(item: ChangeItem, current_ir: IR) -> Optional[Cha
                 field_def = entity.fields[eff.field_name]
                 effect = _effect_spec_to_effect(eff, field_def, entity=entity, ir=current_ir)
             if effect is None:
+                return None
+            # The same-field check above misses cross-entity and for-each effects.
+            # An exact duplicate would double the change the description promises.
+            if effect in action.effects:
                 return None
             return AddEffectChange(
                 entity_name=entity_name,
@@ -1127,7 +1134,8 @@ def _effect_spec_to_effect(spec: "EffectSpec", field_def: FieldDef, entity: Enti
 
         target_fdef = ref_entity.fields[spec.target_entity_field]
 
-        # Reject field references in cross-entity target_value (Bug 3)
+        # Field references in cross-entity target_value are rejected. Tests would treat
+        # them as literal strings, such as 'this.work_date'.
         if isinstance(spec.target_value, str) and "this." in spec.target_value:
             return None
 

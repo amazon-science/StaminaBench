@@ -1,0 +1,21 @@
+# OpenCode on the iterative RESTful server generation benchmark
+# Usage: python -m staminabench.run_eval --configs configs/opencode_restful.yaml
+
+agent: OPENCODE
+benchmark: RESTFUL_SERVER_GEN_ITERATIVE
+output_dir: results/opencode_restful
+
+opencode:
+  model: amazon-bedrock/zai.glm-5
+
+docker:
+  image_name: agent-benchmarking:opencode
+
+restful_server_gen_iterative:
+  n_scenarios: 20
+  n_turns: 100
+  attempt_limit: 10
+  base_seed: 42
+
+batch_size: 5
+use_docker: true

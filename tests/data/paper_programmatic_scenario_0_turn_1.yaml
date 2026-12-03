@@ -1,0 +1,194 @@
+schema: '0.1'
+name: generated-api-2e-2o-1l
+defaults:
+  id_type: string
+  crud: true
+types:
+  DogPhase:
+    kind: enum
+    values:
+    - in_progress
+    - review
+    - planning
+  PageLevel:
+    kind: enum
+    values:
+    - beginner
+    - advanced
+    - intermediate
+entities:
+  Comment:
+    fields:
+      active_backup_verified:
+        type: bool
+        required: true
+        nullable: true
+      credits_previous:
+        type: float
+        required: true
+        nullable: true
+      height_legacy:
+        type: float
+        required: true
+        nullable: true
+      id:
+        type: string
+        primary: true
+        required: false
+        nullable: true
+      level_backup:
+        type: int
+        required: true
+        nullable: true
+        minimum: 0
+        maximum: 10000
+      username_secondary:
+        type: string
+        required: true
+        nullable: true
+        max_len: 255
+  Dog:
+    fields:
+      active_first_secondary:
+        type: bool
+        required: true
+        nullable: true
+      deleted_shared_unique:
+        type: bool
+        required: true
+        nullable: true
+      enabled_local_raw:
+        type: bool
+        required: true
+        nullable: true
+      end_external_public:
+        type: !!python/object/apply:numpy._core.multiarray.scalar
+        - !!python/object/apply:numpy.dtype
+          args:
+          - U8
+          - false
+          - true
+          state: !!python/tuple
+          - 3
+          - <
+          - null
+          - null
+          - null
+          - 32
+          - 4
+          - 8
+        - !!binary |
+          ZAAAAGEAAAB0AAAAZQAAAHQAAABpAAAAbQAAAGUAAAA=
+        required: !!python/object/apply:numpy._core.multiarray.scalar
+        - !!python/object/apply:numpy.dtype
+          args:
+          - b1
+          - false
+          - true
+          state: !!python/tuple
+          - 3
+          - '|'
+          - null
+          - null
+          - null
+          - -1
+          - -1
+          - 0
+        - !!binary |
+          AA==
+        nullable: false
+      id:
+        type: string
+        primary: true
+        required: false
+        nullable: true
+      level_last:
+        type: int
+        required: true
+        nullable: true
+      phase:
+        type: DogPhase
+        required: true
+        nullable: true
+        default: in_progress
+      rank_root_private:
+        type: int
+        required: true
+        nullable: true
+  Page:
+    fields:
+      active_unique:
+        type: bool
+        required: true
+        nullable: true
+      comment:
+        type: Comment?
+        required: false
+        nullable: true
+      id:
+        type: string
+        primary: true
+        required: false
+        nullable: true
+      level:
+        type: PageLevel
+        required: true
+        nullable: true
+        default: beginner
+      name_external:
+        type: string
+        required: true
+        nullable: true
+        max_len: !!python/object/apply:numpy._core.multiarray.scalar
+        - !!python/object/apply:numpy.dtype
+          args:
+          - i8
+          - false
+          - true
+          state: !!python/tuple
+          - 3
+          - <
+          - null
+          - null
+          - null
+          - -1
+          - -1
+          - 0
+        - !!binary |
+          WgAAAAAAAAA=
+      priority_raw:
+        type: int
+        required: true
+        nullable: true
+        minimum: 0
+        maximum: 10000
+      public_private:
+        type: bool
+        required: true
+        nullable: true
+analytics:
+- path: /analytics/page/priority_raw/max
+  method: GET
+  scope: all(Page)
+  returns: int
+  expr: max(map($, .priority_raw))
+actions:
+- entity: Dog
+  name: approve
+  status_field: phase
+  from_values:
+  - review
+  target_value: in_progress
+- entity: Dog
+  name: archive
+  status_field: phase
+  from_values:
+  - in_progress
+  - planning
+  target_value: review
+- entity: Page
+  name: reopen
+  status_field: level
+  from_values:
+  - beginner
+  target_value: advanced

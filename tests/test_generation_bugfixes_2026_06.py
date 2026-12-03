@@ -1,16 +1,8 @@
 #!/usr/bin/env python3
-"""Regression tests for the generation-pipeline bug fixes documented in
-mds/claude/generation_code_review_2026-06-05.md (fixing_bugs branch, 2026-06-05).
+"""Regression tests for the generation pipeline.
 
-Covers:
-  #1  RenameEntity enum ownership (no prefix-collision corruption)
-  #2  Atomic two-phase action endpoint (cross-entity/for-each effects bounds-guarded)
-  #4  Same-field effects accumulate (no lost update) + single bounds check
-  #9  Initial-spec analytics field must exist and be numeric; duplicate enum values
-  #12 RenameEntity asserts a fresh target name
-  #13 sum-aggregate codegen does a single repo lookup per id
-  #14a LLM sampler casts int-field bounds back to int
-  #14b prereq-clamp test-data functions re-coerce int after clamping
+They pin schema-change validation, action endpoint codegen, sampler guardrails and the seeding of
+happy-path and guard-violation test data.
 """
 import sys
 from pathlib import Path
@@ -28,12 +20,12 @@ from staminabench.benchmarks.restful_server_generation.schema_gen.ir.action_mode
     clamp_increment_amount,
 )
 from staminabench.benchmarks.restful_server_generation.schema_gen.changes.model import RenameEntity
-from staminabench.benchmarks.restful_server_generation.schema_gen.codegen.generators import generate_app
+from staminabench.benchmarks.restful_server_generation.schema_gen.codegen.generators import generate_app, generate_models
 from staminabench.benchmarks.restful_server_generation import llm_samplers
 
 
 # --------------------------------------------------------------------------- #
-# #1 + #12 RenameEntity
+# RenameEntity
 # --------------------------------------------------------------------------- #
 
 def _collision_ir():
@@ -72,7 +64,7 @@ def test_rename_entity_asserts_fresh_target_name():
 
 
 # --------------------------------------------------------------------------- #
-# #2 Atomic two-phase action endpoint
+# Atomic two-phase action endpoint
 # --------------------------------------------------------------------------- #
 
 def _cross_effect_ir():
@@ -126,8 +118,55 @@ def test_action_validates_before_mutating():
     assert last_raise < first_update, "a cross-entity update happens before a bounds check"
 
 
+def _two_effects_same_ref_ir():
+    """Build an action with two cross-entity effects on one ref field, an increment and a set."""
+    return IR(
+        schema_version="1.0", name="t", enums={}, analytics=[],
+        entities={
+            "Reservation": EntityDef(name="Reservation", fields={
+                "id": FieldDef(name="id", type="string", primary=True),
+                "status": FieldDef(name="status", type="string"),
+                "customer_ref": FieldDef(name="customer_ref",
+                                         type=RefType(entity="Customer", nullable=True),
+                                         required=False, nullable=True),
+            }),
+            "Customer": EntityDef(name="Customer", fields={
+                "id": FieldDef(name="id", type="string", primary=True),
+                "total": FieldDef(name="total", type="int", minimum=0, maximum=10000),
+                "note": FieldDef(name="note", type="string"),
+            }),
+        },
+        actions={
+            "Reservation.complete": ActionDef(
+                entity="Reservation", name="complete", status_field="status",
+                from_values=("open",), target_value="done",
+                effects=(
+                    CrossEntityEffect(ref_field="customer_ref", ref_entity="Customer",
+                                      effect=IncrementField(field_name="total", amount=1)),
+                    CrossEntityEffect(ref_field="customer_ref", ref_entity="Customer",
+                                      effect=SetField(field_name="note", value=Literal("x"))),
+                ),
+            ),
+        },
+    )
+
+
+def test_cross_entity_effects_same_ref_no_lost_update():
+    """Each cross-entity apply re-fetches its entity so sibling effects do not lose updates."""
+    code = generate_app(_two_effects_same_ref_ir())
+    body = code[code.index("def complete_reservation"):]
+    body = body[:body.index("updated = item.model_copy")]
+    assert "_ce_cur_0 = repos['Customer'].get(" in body
+    assert "_ce_cur_1 = repos['Customer'].get(" in body
+    # The composed value parenthesises the increment as (_ce_cur_0.total) + 1.
+    assert "_ce_cur_0.model_copy" in body and "(_ce_cur_0.total) + 1" in body
+    assert "_ce_cur_1.model_copy" in body and '"note":' in body
+    # A stale `total` in the second update would revert the increment.
+    assert "_ce_cur_1.total" not in body
+
+
 # --------------------------------------------------------------------------- #
-# #4 Same-field effects accumulate
+# Same-field effects accumulate
 # --------------------------------------------------------------------------- #
 
 def test_same_field_increments_accumulate():
@@ -153,7 +192,7 @@ def test_same_field_increments_accumulate():
 
 
 # --------------------------------------------------------------------------- #
-# #13 sum-aggregate single lookup
+# sum-aggregate single lookup
 # --------------------------------------------------------------------------- #
 
 def test_sum_aggregate_single_lookup():
@@ -187,7 +226,7 @@ def test_sum_aggregate_single_lookup():
 
 
 # --------------------------------------------------------------------------- #
-# #14a LLM sampler casts int-field bounds back to int
+# LLM sampler casts int-field bounds back to int
 # --------------------------------------------------------------------------- #
 
 def test_int_field_bounds_cast_to_int():
@@ -210,7 +249,7 @@ def test_field_name_with_leading_space_rejected():
     # An LLM-sampled field name with a leading space (' hourly_rate') is emitted verbatim
     # as a model attribute; codegen then produces `    + ' hourly_rate'` = 5-space indent
     # -> IndentationError -> GT server won't import -> "server not ready". Reject it so the
-    # sampler re-samples. (Found in 20x100 LLM gen, scenario 5 turn 68.)
+    # sampler re-samples.
     assert llm_samplers._field_spec_to_field_def(
         llm_samplers.FieldSpec(name=" hourly_rate", type="float")
     ) is None
@@ -282,7 +321,7 @@ def test_change_constraint_int_bounds_cast_to_int():
 
 
 # --------------------------------------------------------------------------- #
-# #14b prereq-clamp test-data functions re-coerce int after clamping
+# prereq-clamp test-data functions re-coerce int after clamping
 # --------------------------------------------------------------------------- #
 
 def test_clamp_increment_amount_int_field():
@@ -343,6 +382,56 @@ def test_satisfy_condition_keeps_int_on_float_bound():
     assert _is_int(data["cal"]) and data["cal"] == 2000
 
 
+def test_satisfy_multiple_conditions_neq_does_not_clobber():
+    """A NEQ guard must not overwrite a value that sibling GTE and LTE guards already set."""
+    from staminabench.benchmarks.restful_server_generation.schema_gen.ir import test_model
+    entity = EntityDef(name="MS", fields={
+        "id": FieldDef(name="id", type="string", primary=True),
+        "cost": FieldDef(name="cost", type="float", minimum=0.0),
+    })
+    ir = IR(schema_version="1.0", name="t", enums={}, analytics=[], entities={"MS": entity})
+    conds = (
+        Comparison(left=FieldRef(path=["this", "cost"]), op=CompOp.LTE, right=Literal(value=50000.0)),
+        Comparison(left=FieldRef(path=["this", "cost"]), op=CompOp.GTE, right=Literal(value=100.0)),
+        Comparison(left=FieldRef(path=["this", "cost"]), op=CompOp.NEQ, right=Literal(value=0.0)),
+    )
+    data = test_model._make_condition_satisfying_data({"cost": 0.0}, conds, entity, ir)
+    cost = data["cost"]
+    assert cost <= 50000.0 and cost >= 100.0 and cost != 0.0, f"cost={cost} violates a guard"
+
+
+def test_for_each_increment_over_condition_list_has_headroom():
+    """Prereqs built by a count guard on the for-each list also get increment headroom."""
+    from staminabench.benchmarks.restful_server_generation.schema_gen.ir import test_model
+    # Neither prereq on 'shifts' has headroom for +0.5 under 24.0.
+    ref_entity = "Shift"
+    prereqs_raw = [
+        ("/shift", {"id": "_prereq_0", "hours": 23.9}, "shifts", "_prereq_0"),
+        ("/shift", {"id": "_prereq_1", "hours": 23.8}, "shifts", "_prereq_1"),
+    ]
+    entity = EntityDef(name="Item", fields={
+        "id": FieldDef(name="id", type="string", primary=True),
+        "shifts": FieldDef(name="shifts", type=ListType(of=RefType(entity="Shift"))),
+    })
+    shift = EntityDef(name="Shift", fields={
+        "id": FieldDef(name="id", type="string", primary=True),
+        "hours": FieldDef(name="hours", type="float", minimum=0.5, maximum=24.0),
+    })
+    ir = IR(schema_version="1.0", name="t", enums={}, analytics=[],
+            entities={"Item": entity, "Shift": shift})
+    action = ActionDef(
+        entity="Item", name="approve", status_field="status",
+        from_values=("a",), target_value="b",
+        conditions=(Comparison(left=Aggregate(func="count", list_field="shifts", ref_entity="Shift"),
+                               op=CompOp.GTE, right=Literal(value=5)),),
+        effects=(ForEachEffect(list_field="shifts", ref_entity="Shift",
+                               effect=IncrementField(field_name="hours", amount=0.5)),),
+    )
+    test_model._give_cross_entity_increment_headroom(action, prereqs_raw, ir)
+    for _, data, _, _ in prereqs_raw:
+        assert data["hours"] + 0.5 <= 24.0, f"hours={data['hours']} has no headroom for +0.5"
+
+
 def test_datetime_guard_condition_violate_and_satisfy():
     """Guard conditions on datetime fields (>, >=, <, <=) must build violating and
     satisfying test data without crashing (the value is a string, not a number)."""
@@ -389,7 +478,7 @@ def test_make_condition_violating_data_keeps_int_on_float_bound():
 
 
 # --------------------------------------------------------------------------- #
-# #9 Initial-spec analytics validation
+# Initial-spec analytics validation
 # --------------------------------------------------------------------------- #
 
 def _initial_output(analytics_field, field_type="int"):
@@ -441,7 +530,7 @@ def test_initial_spec_rejects_duplicate_enum_values():
 
 
 # --------------------------------------------------------------------------- #
-# #2 Live end-to-end: atomic cross-entity bounds (action 409s, zero mutation)
+# On a live server an out-of-bounds action returns 409 and mutates nothing
 # --------------------------------------------------------------------------- #
 
 def test_cross_entity_bounds_atomic_e2e():
@@ -545,6 +634,19 @@ def test_satisfiable_rejects_eq_neq_contradiction():
     assert conditions_satisfiable((gt, neq)) is True
 
 
+def test_satisfiable_detects_contradictory_datetime_bounds():
+    """Contradictory datetime bounds, compared as canonical strings, are unsatisfiable."""
+    lte = Comparison(FieldRef(["this", "end_default"]), CompOp.LTE, Literal("2020-09-24 23:07:54"))
+    gte = Comparison(FieldRef(["this", "end_default"]), CompOp.GTE, Literal("2021-04-07 22:46:05"))
+    assert conditions_satisfiable((lte, gte)) is False
+    lo = Comparison(FieldRef(["this", "end_default"]), CompOp.GTE, Literal("2020-01-01 00:00:00"))
+    hi = Comparison(FieldRef(["this", "end_default"]), CompOp.LTE, Literal("2021-12-31 00:00:00"))
+    assert conditions_satisfiable((lo, hi)) is True
+    assert conditions_satisfiable((lte,)) is True
+    eq = Comparison(FieldRef(["this", "end_default"]), CompOp.EQ, Literal("2022-01-01 00:00:00"))
+    assert conditions_satisfiable((eq, hi)) is False
+
+
 def test_validate_arith_expr_rejects_division():
     """Division is excluded (divisor can be 0 -> unguardable ZeroDivisionError)."""
     assert validate_arith_expr("this.a * this.b") is True
@@ -639,12 +741,6 @@ def test_llm_sum_threshold_guardrails():
 
 # --------------------------------------------------------------------------- #
 # Tightening field bounds must not strand an existing action effect
-# (2026-06-09): seed 45 turn 2 sampled AddEffect(SetField likes_verified=144)
-# alongside ChangeValueConstraint(likes_verified min 0->200) in one batch. The
-# effect literal, valid against the old bounds, became out of range -> the GT
-# action 409'd on its own happy path -> the happy-path test failed against a
-# correct server. ChangeValueConstraint.apply now rejects (ValueError) when a
-# tightened numeric bound would break an effect on that field.
 # --------------------------------------------------------------------------- #
 
 def _ir_with_effect(effect):
@@ -681,12 +777,13 @@ def _apply_constraint(ir, **kwargs):
 
 
 def test_tighten_bounds_rejects_stranded_setfield():
+    # The composed-chain check reports a stranded literal as "leaves no starting value".
     # SetField sets likes=144; tightening minimum to 200 strands it.
     ir = _ir_with_effect(SetField(field_name="likes", value=Literal(value=144)))
-    with pytest.raises(ValueError, match="out of range"):
+    with pytest.raises(ValueError, match="leaves no starting value"):
         _apply_constraint(ir, new_minimum=200)
     # max below the literal also strands it.
-    with pytest.raises(ValueError, match="out of range"):
+    with pytest.raises(ValueError, match="leaves no starting value"):
         _apply_constraint(ir, new_maximum=100)
     # A tighten that still contains 144 is fine.
     res = _apply_constraint(ir, new_minimum=100, new_maximum=500)
@@ -696,7 +793,7 @@ def test_tighten_bounds_rejects_stranded_setfield():
 def test_tighten_bounds_rejects_stranded_increment():
     # Increment by 600 needs >=600 headroom; squeezing the range to [0,100] leaves none.
     ir = _ir_with_effect(IncrementField(field_name="likes", amount=600))
-    with pytest.raises(ValueError, match="headroom"):
+    with pytest.raises(ValueError, match="leaves no starting value"):
         _apply_constraint(ir, new_minimum=0, new_maximum=100)
     # A range that still admits the increment is fine.
     res = _apply_constraint(ir, new_minimum=0, new_maximum=900)
@@ -790,7 +887,7 @@ def test_for_each_increment_prereq_has_headroom():
 
 
 # --------------------------------------------------------------------------- #
-# Pass 7 (2026-06-10): four more confirmed false-negative / crash sources.
+# False-negative and crash sources
 # --------------------------------------------------------------------------- #
 
 def test_llm_cross_entity_setfield_literal_is_clamped():
@@ -887,15 +984,27 @@ def test_delete_entity_drops_anyall_condition_referencing_it():
     assert res.new_ir.actions["Order.pay"].conditions == ()
 
 
+def test_scalar_field_default_emitted_in_server_model():
+    """The generated Pydantic model carries an explicit default on a scalar field."""
+    e = EntityDef(name="Widget", fields={
+        "id": FieldDef(name="id", type="string", primary=True),
+        "score": FieldDef(name="score", type="int", required=True, nullable=False,
+                          default=100, minimum=0, maximum=1000),
+        "label": FieldDef(name="label", type="string", required=True, nullable=False,
+                          default="new"),
+    })
+    ir = IR(schema_version="1.0", name="t", enums={}, entities={"Widget": e}, analytics=[])
+    src = generate_models(ir)
+    # The int default lands inside Field(...) alongside its bounds. The string default is bare.
+    assert "default=100" in src
+    assert "label: str = 'new'" in src
+    # A field without a default stays required.
+    assert "id: str\n" in src
+
+
 def test_same_field_increment_and_condition_has_headroom():
     """A field that is BOTH a guard target and an increment target must be seeded so
-    it satisfies the guards AND leaves room for the increment.
-
-    Repro of v_release_llm scenario 2 turn 41 (Project.complete_project): revision_count
-    int[0,100] guarded by `>= 1 AND >= 2` and incremented by 1. The old headroom pass
-    skipped any condition field outright, so a random seed of 100 survived `max(current,
-    val)` GTE satisfaction and the +1 effect 409'd ("Effect on revision_count would
-    violate field constraints") — the GT failed its own happy-path test."""
+    it satisfies the guards AND leaves room for the increment."""
     proj = EntityDef(name="Project", fields={
         "id": FieldDef(name="id", type="string", primary=True),
         "status": FieldDef(name="status", type="ProjStatus", required=True, nullable=False),
@@ -921,29 +1030,10 @@ def test_same_field_increment_and_condition_has_headroom():
     assert seeded + 1 <= 100, f"no increment headroom: {seeded} + 1 > 100"
 
 
-def test_condition_numeric_floor_picks_tightest_lower_bound():
-    """_condition_numeric_floor returns the largest lower bound across a field's own
-    `>=`/`>` guards (and None when no lower-bound guard constrains it)."""
-    from staminabench.benchmarks.restful_server_generation.schema_gen.ir.test_model import _condition_numeric_floor
-    conds = (
-        Comparison(left=FieldRef(path=["this", "x"]), op=CompOp.GTE, right=Literal(value=1)),
-        Comparison(left=FieldRef(path=["this", "x"]), op=CompOp.GT, right=Literal(value=4)),
-        Comparison(left=FieldRef(path=["this", "y"]), op=CompOp.GTE, right=Literal(value=9)),
-    )
-    assert _condition_numeric_floor("x", conds) == 5   # max(1, 4+1 for GT int)
-    assert _condition_numeric_floor("y", conds) == 9
-    assert _condition_numeric_floor("z", conds) is None
-
-
 def test_upper_bound_guard_increment_keeps_satisfied_value():
     """A field that is an increment target AND has only an UPPER-bound guard (`<`/`<=`)
     must keep the low value _satisfy_condition picked — the headroom pass must NOT
-    overwrite it with a near-max seat (which would violate the guard).
-
-    Repro of v_release_deterministic scenario 11 turn 11 (approve): credits_flaky < 46.71
-    with effect +0.5. The first cut of the headroom fix had no lower floor (guard is `<`),
-    fell through to an unconditional re-seat near the max, and the GT 409'd ('condition
-    not met') on its own happy path."""
+    overwrite it with a near-max seat (which would violate the guard)."""
     e = EntityDef(name="Repo", fields={
         "id": FieldDef(name="id", type="string", primary=True),
         "phase": FieldDef(name="phase", type="Phase", required=True, nullable=False),
@@ -961,18 +1051,14 @@ def test_upper_bound_guard_increment_keeps_satisfied_value():
                 effects=(IncrementField(field_name="credits", amount=0.5),))})
     spec = _happy_spec(ir, "Repo.approve")
     seeded = spec.setup_data["credits"]
+    # The GT checks the guard on the pre-action value and only bounds-checks the increment.
     assert seeded < 46.71, f"violates guard credits < 46.71: {seeded}"
-    assert seeded + 0.5 < 46.71, f"increment breaks guard: {seeded} + 0.5"
+    assert 0.0 <= seeded + 0.5 <= 100.0, f"increment leaves bounds: {seeded} + 0.5"
 
 
 def test_eq_violation_at_field_max_stays_in_bounds():
     """Violating `field == val` where val sits at the field's max must pick an in-bounds
-    value != val (step down), not val + offset which clamps back to val.
-
-    Repro of v_release_llm scenario 0 turn 77: an all(milestones, completion_ratio == 100.0)
-    guard, completion_ratio float[0,100]. The violation builder set 100+999 → clamped to 100
-    → "violation impossible" → no violating prereq created → empty list → all() is vacuously
-    true → GT returns 200 instead of 409 and the guard-failure test fails."""
+    value != val (step down), not val + offset which clamps back to val."""
     from staminabench.benchmarks.restful_server_generation.schema_gen.ir.test_model import _make_condition_violating_data
     fd = FieldDef(name="ratio", type="float", required=True, nullable=False,
                   minimum=0.0, maximum=100.0)
@@ -995,6 +1081,19 @@ def test_eq_violation_at_field_min_steps_up():
     cond = Comparison(left=FieldRef(path=["this", "n"]), op=CompOp.EQ, right=Literal(value=0))
     out = _make_condition_violating_data({"n": 0}, cond, ent, ir)
     assert out is not None and out["n"] != 0 and 0 <= out["n"] <= 10
+
+
+def test_condition_numeric_floor_picks_tightest_lower_bound():
+    """_condition_numeric_floor returns the tightest lower bound of a field's guards, or None."""
+    from staminabench.benchmarks.restful_server_generation.schema_gen.ir.test_model import _condition_numeric_floor
+    conds = (
+        Comparison(left=FieldRef(path=["this", "x"]), op=CompOp.GTE, right=Literal(value=1)),
+        Comparison(left=FieldRef(path=["this", "x"]), op=CompOp.GT, right=Literal(value=4)),
+        Comparison(left=FieldRef(path=["this", "y"]), op=CompOp.GTE, right=Literal(value=9)),
+    )
+    assert _condition_numeric_floor("x", conds) == 5   # max(1, 4+1 for GT int)
+    assert _condition_numeric_floor("y", conds) == 9
+    assert _condition_numeric_floor("z", conds) is None
 
 
 def test_empty_integer_window_is_unsatisfiable():
@@ -1118,11 +1217,7 @@ def test_all_guard_failure_test_skipped_when_unviolatable():
 def test_negative_increment_under_upper_guard_keeps_min_headroom():
     """A same-entity negative IncrementField on a field guarded ONLY by an upper bound
     (`<`/`<=`) must be seeded with room above the MIN, not left at a _satisfy_condition
-    value that can sit near the min and underflow after the decrement.
-
-    Repro of v_release_deterministic scenario 6 turn 99 (activate): credits < 48.11 on a
-    float[20,80] field with effect -0.5. The seeder set credits=20.09 (satisfies < 48.11
-    but near the min) → 20.09 - 0.5 = 19.59 < 20 → GT 409s its own happy path."""
+    value that can sit near the min and underflow after the decrement."""
     e = EntityDef(name="Env", fields={
         "id": FieldDef(name="id", type="string", primary=True),
         "status": FieldDef(name="status", type="S", required=True, nullable=False),
@@ -1177,8 +1272,7 @@ def test_foreach_positive_increment_under_upper_list_guard():
 def test_multiple_count_conditions_respect_tightest_limit():
     """Two count guards on the same list (count <= 2 AND count <= 3) must seed the happy
     path with <= 2 items. The looser guard processed second used to top the list up to 3,
-    violating the tighter <= 2 → GT 409s its own happy path (repro: v_release_llm_pass2
-    scenario 1 turn 81, seedbatch start_testing)."""
+    violating the tighter <= 2 → GT 409s its own happy path."""
     from staminabench.benchmarks.restful_server_generation.schema_gen.ir.action_model import Aggregate
     dis = EntityDef(name="Disease", fields={"id": FieldDef(name="id", type="string", primary=True)})
     batch = EntityDef(name="Batch", fields={
@@ -1208,8 +1302,7 @@ def test_multiple_count_conditions_respect_tightest_limit():
 def test_enum_value_starting_with_digit_generates_valid_member():
     """An enum value that isn't a valid Python identifier (e.g. '3d_print' → '3D_PRINT',
     which can't start with a digit) must still produce an importable models.py. Otherwise
-    the GT server raises SyntaxError on import and fails its whole suite (repro:
-    v_release_llm_pass2 scenario 15 turn 35, PrintJobPrintType with value '3d_print')."""
+    the GT server raises SyntaxError on import and fails its whole suite."""
     from staminabench.benchmarks.restful_server_generation.schema_gen.codegen.generators import (
         generate_models, _enum_member_name)
     # unit: sanitizer always yields a valid identifier, value preserved separately
@@ -1231,9 +1324,7 @@ def test_any_over_count_capped_list_has_qualifying_member():
     """An any(list, sub) guard that shares a list with a count(list) <= N upper bound must
     still get a qualifying member. The count cap can leave the any-builder no capacity to
     add its own item, so an existing (count-created) prereq must be coerced to satisfy the
-    sub-condition — else any() is false and the GT 409s its own happy path (repro:
-    v_release_llm_pass2 scenario 18 turn 100, order cancel: count(shipments) <= 1 AND
-    any(shipments, processing_time_minutes > 2880))."""
+    sub-condition. Otherwise any() is false and the GT 409s its own happy path."""
     from staminabench.benchmarks.restful_server_generation.schema_gen.ir.action_model import Aggregate, AnyAll
     ship = EntityDef(name="Shipment", fields={
         "id": FieldDef(name="id", type="string", primary=True),
@@ -1268,7 +1359,7 @@ def test_entity_name_must_be_valid_python_identifier():
     """An LLM-emitted entity name that isn't a Python identifier (e.g. 'PromoC ampaign'
     with an embedded space) must be rejected — codegen uses entity names verbatim as class
     /type names (MemoryRepo[Name]), so a bad name makes the GT server fail to import with a
-    SyntaxError (repro: v_release_llm_pass2 scenario 2 turn 51, 'PromoC ampaign')."""
+    SyntaxError."""
     from staminabench.benchmarks.restful_server_generation import llm_samplers as ls
     v = ls._is_valid_py_identifier
     assert v("PromoCampaign") and v("Order") and v("TaskItem")
@@ -1281,6 +1372,79 @@ def test_entity_name_must_be_valid_python_identifier():
     assert ls._entity_spec_to_entity_def(ls.EntitySpec(name="PromoC ampaign", fields=[])) is None
     good = ls._entity_spec_to_entity_def(ls.EntitySpec(name="PromoCampaign", fields=[]))
     assert good is not None and good.name == "PromoCampaign"
+
+
+# --------------------------------------------------------------------------- #
+# Effect changes that would contradict their NL description
+# --------------------------------------------------------------------------- #
+
+def test_llm_add_effect_rejects_duplicate_cross_entity_effect():
+    """The LLM add_effect path rejects an exact-duplicate cross-entity effect."""
+    from staminabench.benchmarks.restful_server_generation.llm_samplers import (
+        ChangeItem, EffectSpec, change_item_to_change_spec,
+    )
+    trail = EntityDef(name="Trail", fields={
+        "id": FieldDef(name="id", type="string", primary=True),
+        "maintenance_priority": FieldDef(name="maintenance_priority", type="int",
+                                         minimum=0, maximum=10, required=True, nullable=False)})
+    incident = EntityDef(name="TrailIncident", fields={
+        "id": FieldDef(name="id", type="string", primary=True),
+        "status": FieldDef(name="status", type="IncidentStatus", required=True, nullable=False),
+        "trail": FieldDef(name="trail", type=RefType(entity="Trail"),
+                          required=True, nullable=False)})
+    existing = CrossEntityEffect(ref_field="trail", ref_entity="Trail",
+                                 effect=IncrementField(field_name="maintenance_priority", amount=1))
+    action = ActionDef(entity="TrailIncident", name="escalate_urgency", status_field="status",
+                       from_values=("open",), target_value="urgent", effects=(existing,))
+    ir = IR(schema_version="1.0", name="s", analytics=[],
+            enums={"IncidentStatus": EnumType(name="IncidentStatus", values=["open", "urgent"])},
+            entities={"Trail": trail, "TrailIncident": incident},
+            actions={"TrailIncident.escalate_urgency": action})
+    spec = ChangeItem(
+        type="add_effect", target_entity="TrailIncident", action_name="escalate_urgency",
+        effect=EffectSpec(field_name="maintenance_priority", effect_type="cross_entity",
+                          ref_field="trail", target_entity_field="maintenance_priority",
+                          target_effect_type="increment", target_value=1))
+    assert change_item_to_change_spec(spec, ir) is None
+    # A different inner field on the same ref_field is still allowed.
+    trail.fields["closures"] = FieldDef(name="closures", type="int", minimum=0, maximum=10,
+                                        required=True, nullable=False)
+    spec2 = ChangeItem(
+        type="add_effect", target_entity="TrailIncident", action_name="escalate_urgency",
+        effect=EffectSpec(field_name="closures", effect_type="cross_entity",
+                          ref_field="trail", target_entity_field="closures",
+                          target_effect_type="increment", target_value=1))
+    assert change_item_to_change_spec(spec2, ir) is not None
+
+
+def test_remove_effect_raises_when_no_effect_matches():
+    """RemoveEffect.apply raises when no effect equals the captured one."""
+    from staminabench.benchmarks.restful_server_generation.schema_gen.changes.model import RemoveEffect
+    review = EntityDef(name="BookReview", fields={
+        "id": FieldDef(name="id", type="string", primary=True),
+        "status": FieldDef(name="status", type="ReviewStatus", required=True, nullable=False),
+        "book_ref": FieldDef(name="book_ref", type=RefType(entity="Book"),
+                             required=True, nullable=False)})
+    book = EntityDef(name="Book", fields={
+        "id": FieldDef(name="id", type="string", primary=True),
+        "publication_status": FieldDef(name="publication_status", type="string",
+                                       required=True, nullable=False)})
+    present = CrossEntityEffect(ref_field="book_ref", ref_entity="Book",
+                                effect=SetField(field_name="publication_status",
+                                                value=Literal(value="reviewed")))
+    action = ActionDef(entity="BookReview", name="approve", status_field="status",
+                       from_values=("pending",), target_value="approved", effects=(present,))
+    ir = IR(schema_version="1.0", name="s", analytics=[],
+            enums={"ReviewStatus": EnumType(name="ReviewStatus", values=["pending", "approved"])},
+            entities={"Book": book, "BookReview": review},
+            actions={"BookReview.approve": action})
+    stale = CrossEntityEffect(ref_field="book_ref", ref_entity="Book",
+                              effect=SetField(field_name="publication_status",
+                                              value=Literal(value="published")))
+    with pytest.raises(ValueError, match="found no effect equal"):
+        RemoveEffect(entity_name="BookReview", action_name="approve", effect=stale).apply(ir, None)
+    res = RemoveEffect(entity_name="BookReview", action_name="approve", effect=present).apply(ir, None)
+    assert res.new_ir.actions["BookReview.approve"].effects == ()
 
 
 if __name__ == "__main__":

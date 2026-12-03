@@ -206,6 +206,25 @@ def _random_condition(entity, rng):
     else:
         threshold = round(float(threshold), 2)
 
+    # A strict op at a range endpoint, such as LT at min, excludes every valid value.
+    # The threshold moves one step inward so the seeder can satisfy it.
+    lo, hi = field_def.minimum, field_def.maximum
+    step = 1 if field_def.type == "int" else 0.01
+    if op == CompOp.LT and lo is not None and threshold <= lo:
+        threshold = lo + step
+    elif op == CompOp.GT and hi is not None and threshold >= hi:
+        threshold = hi - step
+    elif op == CompOp.LTE and lo is not None and threshold < lo:
+        threshold = lo
+    elif op == CompOp.GTE and hi is not None and threshold > hi:
+        threshold = hi
+    if field_def.type == "float":
+        threshold = round(float(threshold), 2)
+    # A strict op can never hold on a single-point range.
+    if lo is not None and hi is not None and lo == hi:
+        op = CompOp.GTE if op in (CompOp.GT, CompOp.GTE) else CompOp.LTE
+        threshold = lo
+
     return Comparison(
         left=FieldRef(path=["this", field_name]),
         op=op,

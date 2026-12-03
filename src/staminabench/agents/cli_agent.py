@@ -12,7 +12,7 @@ from typing import Optional, List
 from pathlib import Path
 
 from staminabench.agent import Agent
-from staminabench.docker_environment import DockerEnvironment
+from staminabench.docker_environment import DockerEnvironment, redact_env_values
 from staminabench.user import User
 from staminabench.environment import Environment
 from staminabench.trajectory_info import TrajectoryInfo
@@ -256,7 +256,7 @@ class CLIBasedAgent(Agent):
         """
         with open(output_file, "a") as f:
             f.write(f"\n{'=' * 60}\n")
-            f.write(f"Command: {' '.join(cmd_parts)}\n")
+            f.write(f"Command: {' '.join(redact_env_values(cmd_parts))}\n")
             if attempt > 0:
                 f.write(f"Retry: {attempt + 1}/{self.config.retries}\n")
             f.write(f"{'=' * 60}\n")
@@ -424,7 +424,7 @@ class CLIBasedAgent(Agent):
         # Prepare command (dockerize if needed) using hook
         cmd_parts = self._prepare_command(cmd_parts, working_dir)
 
-        logger.info(f"Executing: {' '.join(cmd_parts)}")
+        logger.info(f"Executing: {' '.join(redact_env_values(cmd_parts))}")
 
         last_error = None
 

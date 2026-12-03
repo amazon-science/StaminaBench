@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import yaml
 import os
 import sys
 from pathlib import Path
@@ -8,6 +7,7 @@ from typing import Union, Optional
 
 from staminabench.benchmarks.restful_server_generation.schema_gen.ir.builder import build_ir
 from staminabench.benchmarks.restful_server_generation.schema_gen.ir.model import IR
+from staminabench.benchmarks.restful_server_generation.schema_gen.schemagen.yaml_load import load_schema_yaml
 from staminabench.benchmarks.restful_server_generation.schema_gen.codegen.test_generator import generate_standalone_tests
 
 
@@ -79,9 +79,7 @@ def generate_test_suite(
     # Load schema based on input type
     if isinstance(schema, str):
         schema_path = schema
-        with open(schema, "r") as f:
-            schema_data = yaml.safe_load(f)
-        ir = build_ir(schema_data)
+        ir = build_ir(load_schema_yaml(schema))
         if not schema_name:
             schema_name = schema_path
     elif isinstance(schema, dict):

@@ -9,7 +9,6 @@ from functools import partial
 
 from staminabench.agents.mock_agent import MockAgent
 from staminabench.agents.mini_swe_agent import MiniSWEAgent, MiniSWEAgentConfig
-from staminabench.agents.openhands_agent import OpenHandsAgent, OpenHandsAgentConfig
 from staminabench.agents.opencode_agent import OpenCodeAgent, OpenCodeAgentConfig
 from staminabench.agents.qwen_code_agent import QwenCodeAgent, QwenCodeAgentConfig
 from staminabench.agents.kimi_cli_agent import KimiCLIAgent, KimiCLIAgentConfig
@@ -20,6 +19,26 @@ from staminabench.benchmarks.restful_server_generation.benchmark import (
 from staminabench.benchmarks.restful_server_generation.iterative_benchmark import (
     IterativeRESTfulServerBenchmark,
     IterativeRESTfulServerBenchmarkConfig,
+)
+from staminabench.benchmarks.kernel_sim.benchmark import (
+    IterativeKernelSimBenchmark,
+    KernelSimBenchmarkConfig,
+)
+from staminabench.benchmarks.factory_sim.benchmark import (
+    IterativeFactorySimBenchmark,
+    FactorySimBenchmarkConfig,
+)
+from staminabench.benchmarks.elevator_sim.benchmark import (
+    IterativeElevatorSimBenchmark,
+    ElevatorSimBenchmarkConfig,
+)
+from staminabench.benchmarks.warehouse_sim.benchmark import (
+    IterativeWarehouseSimBenchmark,
+    WarehouseSimBenchmarkConfig,
+)
+from staminabench.benchmarks.router_sim.benchmark import (
+    IterativeRouterSimBenchmark,
+    RouterSimBenchmarkConfig,
 )
 from staminabench.docker_environment import DockerEnvironmentConfig, DockerEnvironment
 
@@ -34,11 +53,15 @@ logger = logging.getLogger(__name__)
 class BenchmarkType(Enum):
     RESTFUL_SERVER_GEN = "restful_server_gen"
     RESTFUL_SERVER_GEN_ITERATIVE = "restful_server_gen_iterative"
+    KERNEL_SIM_ITERATIVE = "kernel_sim_iterative"
+    FACTORY_SIM_ITERATIVE = "factory_sim_iterative"
+    ELEVATOR_SIM_ITERATIVE = "elevator_sim_iterative"
+    WAREHOUSE_SIM_ITERATIVE = "warehouse_sim_iterative"
+    ROUTER_SIM_ITERATIVE = "router_sim_iterative"
 
 
 class AgentType(Enum):
     MINI_SWE = "mini_swe"
-    OPENHANDS = "openhands"
     OPENCODE = "opencode"
     QWEN_CODE = "qwen_code"
     KIMI_CLI = "kimi_cli"
@@ -55,7 +78,6 @@ class EvalConfig(ConfigBase):
 
     # Agent specific config classes
     mini_swe: MiniSWEAgentConfig = field(default_factory=MiniSWEAgentConfig)
-    openhands: OpenHandsAgentConfig = field(default_factory=OpenHandsAgentConfig)
     opencode: OpenCodeAgentConfig = field(default_factory=OpenCodeAgentConfig)
     qwen_code: QwenCodeAgentConfig = field(default_factory=QwenCodeAgentConfig)
     kimi_cli: KimiCLIAgentConfig = field(default_factory=KimiCLIAgentConfig)
@@ -66,6 +88,21 @@ class EvalConfig(ConfigBase):
     # Benchmark specific config classes
     restful_server_gen_iterative: IterativeRESTfulServerBenchmarkConfig = field(
         default_factory=IterativeRESTfulServerBenchmarkConfig
+    )
+    kernel_sim_iterative: KernelSimBenchmarkConfig = field(
+        default_factory=KernelSimBenchmarkConfig
+    )
+    factory_sim_iterative: FactorySimBenchmarkConfig = field(
+        default_factory=FactorySimBenchmarkConfig
+    )
+    elevator_sim_iterative: ElevatorSimBenchmarkConfig = field(
+        default_factory=ElevatorSimBenchmarkConfig
+    )
+    warehouse_sim_iterative: WarehouseSimBenchmarkConfig = field(
+        default_factory=WarehouseSimBenchmarkConfig
+    )
+    router_sim_iterative: RouterSimBenchmarkConfig = field(
+        default_factory=RouterSimBenchmarkConfig
     )
 
     # General agent parameters (kept for backward compatibility)
@@ -92,8 +129,11 @@ class EvalConfig(ConfigBase):
     def __post_init__(self):
         if self.quick_debug:
             self.n_scenarios = 1
-            self.restful_server_gen_iterative.n_scenarios = 2
-            self.restful_server_gen_iterative.n_turns = 2
+            for iterative in (self.restful_server_gen_iterative, self.kernel_sim_iterative,
+                              self.factory_sim_iterative, self.elevator_sim_iterative,
+                              self.warehouse_sim_iterative, self.router_sim_iterative):
+                iterative.n_scenarios = 2
+                iterative.n_turns = 2
 
 
 def get_agent(agent_type: AgentType, config: EvalConfig):
@@ -101,8 +141,6 @@ def get_agent(agent_type: AgentType, config: EvalConfig):
     match agent_type:
         case AgentType.MINI_SWE:
             return MiniSWEAgent(config.mini_swe)
-        case AgentType.OPENHANDS:
-            return OpenHandsAgent(config.openhands)
         case AgentType.OPENCODE:
             return OpenCodeAgent(config.opencode)
         case AgentType.QWEN_CODE:
@@ -143,6 +181,46 @@ def get_benchmark(
         case BenchmarkType.RESTFUL_SERVER_GEN_ITERATIVE:
             benchmark = IterativeRESTfulServerBenchmark(
                 config.restful_server_gen_iterative,
+                output_dir=output_dir,
+                env_starter_fn=partial(DockerEnvironment, config=config.docker),
+                scenarios_dir=config.scenarios_dir,
+            )
+            return benchmark
+        case BenchmarkType.KERNEL_SIM_ITERATIVE:
+            benchmark = IterativeKernelSimBenchmark(
+                config.kernel_sim_iterative,
+                output_dir=output_dir,
+                env_starter_fn=partial(DockerEnvironment, config=config.docker),
+                scenarios_dir=config.scenarios_dir,
+            )
+            return benchmark
+        case BenchmarkType.FACTORY_SIM_ITERATIVE:
+            benchmark = IterativeFactorySimBenchmark(
+                config.factory_sim_iterative,
+                output_dir=output_dir,
+                env_starter_fn=partial(DockerEnvironment, config=config.docker),
+                scenarios_dir=config.scenarios_dir,
+            )
+            return benchmark
+        case BenchmarkType.ELEVATOR_SIM_ITERATIVE:
+            benchmark = IterativeElevatorSimBenchmark(
+                config.elevator_sim_iterative,
+                output_dir=output_dir,
+                env_starter_fn=partial(DockerEnvironment, config=config.docker),
+                scenarios_dir=config.scenarios_dir,
+            )
+            return benchmark
+        case BenchmarkType.WAREHOUSE_SIM_ITERATIVE:
+            benchmark = IterativeWarehouseSimBenchmark(
+                config.warehouse_sim_iterative,
+                output_dir=output_dir,
+                env_starter_fn=partial(DockerEnvironment, config=config.docker),
+                scenarios_dir=config.scenarios_dir,
+            )
+            return benchmark
+        case BenchmarkType.ROUTER_SIM_ITERATIVE:
+            benchmark = IterativeRouterSimBenchmark(
+                config.router_sim_iterative,
                 output_dir=output_dir,
                 env_starter_fn=partial(DockerEnvironment, config=config.docker),
                 scenarios_dir=config.scenarios_dir,

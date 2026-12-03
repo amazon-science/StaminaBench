@@ -11,7 +11,10 @@ from .model import (
     AddConditionToAction, RemoveConditionFromAction,
     AddEffect, RemoveEffect, ModifyCondition,
 )
-from ..ir.model import IR, EntityDef, FieldDef, AnalyticsEndpoint, RefType, ListType, EnumType
+from ..ir.model import (
+    IR, EntityDef, FieldDef, AnalyticsEndpoint, RefType, ListType, EnumType,
+    numeric_sampling_window,
+)
 from ..ir.action_model import (
     ActionDef, Comparison, FieldRef, Literal, CompOp,
     SetField, IncrementField, ArithExpr, Aggregate, AnyAll,
@@ -961,13 +964,12 @@ class ChangeGenerator:
         push the field past its constraints (which would make the action 409 at runtime
         and break happy-path tests).
         """
-        lo = fdef.minimum if fdef.minimum is not None else lo_default
-        hi = fdef.maximum if fdef.maximum is not None else hi_default
-        if lo > hi:
-            lo, hi = hi, lo
+        lo, hi = numeric_sampling_window(fdef, lo_default, hi_default)
         if fdef.type == "int":
             return int(self.rng.integers(int(lo), int(hi) + 1))
-        return round(float(self.rng.uniform(float(lo), float(hi))), 2)
+        value = round(float(self.rng.uniform(float(lo), float(hi))), 2)
+        # Rounding to 2 decimals can push the value just past a bound.
+        return min(max(value, float(lo)), float(hi))
 
     def _generate_arith_expr_effect(self, target_fname, target_fdef, numeric_fields):
         """Generate a SetField with an ArithExpr value combining numeric fields."""
@@ -1078,6 +1080,26 @@ class ChangeGenerator:
             threshold = int(threshold)
         elif field_def.type == "float":
             threshold = round(float(threshold), 2)
+
+        # A strict op at a range endpoint, such as `field < 0` with min=0, excludes every
+        # valid value. The threshold moves one step inward so the seeder can satisfy it.
+        if field_def.type in ("int", "float"):
+            lo, hi = field_def.minimum, field_def.maximum
+            step = 1 if field_def.type == "int" else 0.01
+            if op == CompOp.LT and lo is not None and threshold <= lo:
+                threshold = lo + step
+            elif op == CompOp.GT and hi is not None and threshold >= hi:
+                threshold = hi - step
+            elif op == CompOp.LTE and lo is not None and threshold < lo:
+                threshold = lo
+            elif op == CompOp.GTE and hi is not None and threshold > hi:
+                threshold = hi
+            if field_def.type == "float":
+                threshold = round(float(threshold), 2)
+            # A strict op can never hold on a single-point range.
+            if lo is not None and hi is not None and lo == hi:
+                op = CompOp.GTE if op in (CompOp.GT, CompOp.GTE) else CompOp.LTE
+                threshold = lo
 
         return Comparison(
             left=FieldRef(path=["this", field_name]),

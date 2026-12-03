@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 import argparse
-import yaml
 from pathlib import Path
 from typing import Union
 
 from staminabench.benchmarks.restful_server_generation.schema_gen.ir.builder import build_ir
 from staminabench.benchmarks.restful_server_generation.schema_gen.ir.model import IR
+from staminabench.benchmarks.restful_server_generation.schema_gen.schemagen.yaml_load import load_schema_yaml
 from staminabench.benchmarks.restful_server_generation.schema_gen.codegen.generators import (
     generate_models,
     generate_repository,
@@ -39,9 +39,7 @@ def generate_code(
     # Load schema based on input type
     if isinstance(schema, str):
         # Load from file
-        with open(schema, "r") as f:
-            yaml_data = yaml.safe_load(f)
-        ir = build_ir(yaml_data)
+        ir = build_ir(load_schema_yaml(schema))
     elif isinstance(schema, dict):
         # Build from dictionary
         ir = build_ir(schema)

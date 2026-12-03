@@ -16,7 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IMAGE_NAME="agent-benchmarking"
 
 # Agents with a Dockerfile.<name> in this directory
-ALL_AGENTS=(mini opencode openhands)
+ALL_AGENTS=(mini opencode)
 
 if [ "$#" -eq 0 ]; then
     TARGETS=("${ALL_AGENTS[@]}")

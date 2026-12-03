@@ -33,6 +33,14 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Per-test wall-clock budget for a turn's suite, wide enough for a slow but correct server.
+SECS_PER_TEST_BUDGET = 2.0
+
+
+def count_suite_tests(suite_path: Path) -> int:
+    """Count the test methods a generated suite will run."""
+    return len(re.findall(r"^\s+def test_", suite_path.read_text(), re.MULTILINE))
+
 
 @dataclass
 class RESTChangeBundle:
@@ -77,7 +85,9 @@ class RESTBenchmarkConfig(IterativeBenchmarkConfig):
     language: str = "python"
     database: DatabaseType = DatabaseType.ANY
     use_llm_sampler: bool = False
-    llm_sampler_model_id: Optional[str] = "zai.glm-5"
+    llm_sampler_model_id: Optional[str] = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    # If True, the agent gets the README template from the paper's experiments.
+    paper_readme_template: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -182,11 +192,27 @@ class RESTContinuityValidator(SpecContinuityValidator):
                 f"Changes applied: {[type(cs).__name__ for cs in bundle.specs]}"
             )
 
-        # Sanity check: zero entity overlap is always suspicious
-        if old_entities and not (old_entities & new_entities):
+        # A turn where no old entity survives, by name or by rename, is suspicious.
+        # One bundle can rename an entity several times.
+        renamed_to = {cs.old_name: cs.new_name for cs in bundle.specs
+                      if isinstance(cs, RenameEntity)}
+
+        def _final_name(name):
+            """Return where `name` ends up after this bundle's renames, guarding against a cycle."""
+            seen = {name}
+            while name in renamed_to:
+                name = renamed_to[name]
+                if name in seen:
+                    break
+                seen.add(name)
+            return name
+
+        carried_over = {n for n in old_entities if _final_name(n) in new_entities}
+        if old_entities and not carried_over:
             raise ValueError(
-                f"Schema discontinuity detected: zero entity overlap between turns. "
-                f"Old: {old_entities}, New: {new_entities}"
+                f"Schema discontinuity detected: no entity carried over between turns, by name "
+                f"or by rename. Old: {old_entities}, New: {new_entities}, "
+                f"renames in this bundle: {renamed_to or 'none'}"
             )
 
 
@@ -490,8 +516,14 @@ class RESTTestRunner(TestRunner):
                     timeout=60,
                 )
 
-            # Run tests
-            logger.info(f"Turn {turn}: Running test suite")
+            # The budget scales with the suite, which grows to about 2000 tests by turn 100.
+            # A flat ceiling would turn a hang detector into a speed requirement.
+            test_count = count_suite_tests(test_suite_dir / "run_all_tests.py")
+            test_timeout = max(600, int(test_count * SECS_PER_TEST_BUDGET))
+            logger.info(
+                f"Turn {turn}: Running test suite "
+                f"({test_count} tests, {test_timeout}s budget)"
+            )
             test_result = subprocess.run(
                 [
                     sys.executable,
@@ -502,7 +534,7 @@ class RESTTestRunner(TestRunner):
                 cwd=test_suite_dir,
                 capture_output=True,
                 text=True,
-                timeout=600,
+                timeout=test_timeout,
             )
 
             # Save test output
@@ -656,7 +688,11 @@ class RESTPromptRenderer(PromptRenderer):
         (agent_working_dir / "initial_specification.md").write_text(spec_description)
 
         templates_dir = Path(__file__).parent / "templates"
-        readme_template = (templates_dir / "README_template.md").read_text()
+        if config.paper_readme_template:
+            template_name = "README_template_paper.md"
+        else:
+            template_name = "README_template.md"
+        readme_template = (templates_dir / template_name).read_text()
         readme_template = readme_template.replace("${LANG}", config.language).replace(
             "${DB}", config.database.description()
         )

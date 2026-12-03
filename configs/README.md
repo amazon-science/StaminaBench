@@ -4,12 +4,12 @@ This directory contains example configuration files for evaluation scenarios.
 
 ## Available Configs
 
-### `openhands_restful.yaml`
-- **Agent**: OpenHands
-- **Benchmark**: RESTful Server Generation
+### `opencode_restful.yaml`
+- **Agent**: OpenCode
+- **Benchmark**: Iterative RESTful Server Generation
 
 ```bash
-python -m staminabench.run_eval --configs configs/openhands_restful.yaml
+python -m staminabench.run_eval --configs configs/opencode_restful.yaml
 ```
 
 ## Creating Your Own Config
@@ -21,14 +21,13 @@ python -m staminabench.run_eval --configs configs/openhands_restful.yaml
 ## Overriding Config Values
 
 ```bash
-python -m staminabench.run_eval --configs configs/openhands_restful.yaml --values n_scenarios=20
+python -m staminabench.run_eval --configs configs/opencode_restful.yaml --values restful_server_gen_iterative.n_scenarios=5
 ```
 
 ## Valid Enum Values
 
 ### Agent Types
 - `MINI_SWE` — Mini-SWE
-- `OPENHANDS` — OpenHands CLI
 - `OPENCODE` — OpenCode CLI
 - `QWEN_CODE` — Qwen Code CLI
 - `KIMI_CLI` — Kimi Code CLI
@@ -38,3 +37,4 @@ python -m staminabench.run_eval --configs configs/openhands_restful.yaml --value
 ### Benchmark Types
 - `RESTFUL_SERVER_GEN` — Single-turn RESTful server generation
 - `RESTFUL_SERVER_GEN_ITERATIVE` — Multi-turn iterative server evolution
+- `KERNEL_SIM_ITERATIVE`, `FACTORY_SIM_ITERATIVE`, `ELEVATOR_SIM_ITERATIVE`, `WAREHOUSE_SIM_ITERATIVE`, `ROUTER_SIM_ITERATIVE` — the simulator benchmarks

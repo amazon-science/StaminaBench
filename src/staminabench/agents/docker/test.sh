@@ -7,7 +7,7 @@ set -e
 #   ./test.sh                  # test all
 #   ./test.sh mini opencode    # test a subset
 
-ALL_AGENTS=(mini opencode openhands)
+ALL_AGENTS=(mini opencode)
 
 if [ "$#" -eq 0 ]; then
     TARGETS=("${ALL_AGENTS[@]}")
@@ -18,7 +18,6 @@ fi
 declare -A CHECKS=(
     [mini]="mini --version"
     [opencode]="opencode --version"
-    [openhands]="openhands --version"
 )
 
 for tag in "${TARGETS[@]}"; do
