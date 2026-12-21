@@ -513,7 +513,7 @@ class DockerEnvironment(Environment):
             logger.error(f"Failed to copy {container_path}: {copy_result.stderr}")
             return False
 
-    def dockerize_command(self, command: List[str]) -> List[str]:
+    def dockerize_command(self, command: List[str], stdin: bool = False) -> List[str]:
         """Prefix a command with docker exec to run it inside this container.
 
         Takes a command that would normally run on the host and converts it
@@ -521,6 +521,7 @@ class DockerEnvironment(Environment):
 
         Args:
             command: Command and arguments as a list (e.g., ['python', 'server.py'])
+            stdin: Whether the command reads its stdin, which docker exec then passes on (`-i`)
 
         Returns:
             New command list with docker exec prefix
@@ -540,6 +541,7 @@ class DockerEnvironment(Environment):
         return [
             "docker",
             "exec",
+            *(["-i"] if stdin else []),
             *self._exec_user_args(),
             *self.exec_env_flags,
             "-w",

@@ -78,7 +78,7 @@ class RecordingAgent(CLIBasedAgent):
     def _should_retry(self, result, response):
         return False
 
-    def _run_with_health_monitoring(self, cmd_parts, working_dir):
+    def _run_with_health_monitoring(self, cmd_parts, working_dir, stdin_text=None):
         self.ran.append(cmd_parts)
         return subprocess.CompletedProcess(cmd_parts, 0, stdout="done", stderr="")
 

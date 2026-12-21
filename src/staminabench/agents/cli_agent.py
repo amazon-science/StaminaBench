@@ -20,6 +20,9 @@ from staminabench.configs import ConfigBase
 
 VLLM_PROXY_SCRIPT = Path(__file__).parent / "docker" / "vllm_litellm_proxy.py"
 
+# Linux limits one command-line argument to 128 KiB, the null byte at its end included (MAX_ARG_STRLEN).
+MAX_ARG_STRLEN = 128 * 1024
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(processName)s %(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -70,6 +73,10 @@ class CLIBasedAgent(Agent):
     - _parse_response(): Parse subprocess result
     - _should_retry(): Decide if command should be retried
     """
+
+    # Whether the command reads the prompt on stdin. Otherwise _build_command puts it in the command, as one
+    # argument, which Linux limits to 128 KiB (MAX_ARG_STRLEN).
+    PROMPT_ON_STDIN = False
 
     def __init__(self, config: CLIAgentConfig):
         self.config = config
@@ -210,7 +217,7 @@ class CLIBasedAgent(Agent):
             Modified command parts
         """
         if self.use_docker and self.docker_env:
-            return self.docker_env.dockerize_command(cmd_parts)
+            return self.docker_env.dockerize_command(cmd_parts, stdin=self.PROMPT_ON_STDIN)
         return cmd_parts
 
     def _get_log_filename(self, output_dir: str, step_count: int) -> str:
@@ -321,14 +328,15 @@ class CLIBasedAgent(Agent):
         return result.returncode == 0
 
     def _run_with_health_monitoring(
-        self, cmd_parts: List[str], working_dir: str
+        self, cmd_parts: List[str], working_dir: str, stdin_text: Optional[str] = None
     ) -> subprocess.CompletedProcess:
         """Run subprocess with periodic health checks for the in-container agent.
 
         Uses Popen + poll loop instead of subprocess.run() so we can detect
         dead agent processes in ~30s instead of waiting for the full hard timeout.
 
-        Output is captured via temp files to avoid pipe-buffer deadlocks.
+        Output is captured via temp files to avoid pipe-buffer deadlocks. stdin_text, if given, is fed from a temp
+        file for the same reason.
 
         Raises:
             subprocess.TimeoutExpired: On hard timeout or dead agent detection.
@@ -337,10 +345,18 @@ class CLIBasedAgent(Agent):
         stderr_path = tempfile.mktemp(prefix="agent_stderr_")
 
         try:
-            with open(stdout_path, "w") as stdout_f, open(stderr_path, "w") as stderr_f:
+            with (
+                open(stdout_path, "w") as stdout_f,
+                open(stderr_path, "w") as stderr_f,
+                tempfile.TemporaryFile("w+", encoding="utf-8") as stdin_f,
+            ):
+                if stdin_text is not None:
+                    stdin_f.write(stdin_text)
+                    stdin_f.seek(0)
                 process = subprocess.Popen(
                     cmd_parts,
                     cwd=working_dir,
+                    stdin=stdin_f if stdin_text is not None else None,
                     stdout=stdout_f,
                     stderr=stderr_f,
                     text=True,
@@ -424,7 +440,18 @@ class CLIBasedAgent(Agent):
         # Prepare command (dockerize if needed) using hook
         cmd_parts = self._prepare_command(cmd_parts, working_dir)
 
+        # Without this check, Popen fails with "Argument list too long" on every retry.
+        longest = max(len(part.encode()) for part in cmd_parts)
+        if longest >= MAX_ARG_STRLEN:
+            raise ValueError(
+                f"{type(self).__name__} puts the prompt in the command as one argument. This argument is "
+                f"{longest} bytes, and Linux allows at most {MAX_ARG_STRLEN - 1}."
+            )
+
         logger.info(f"Executing: {' '.join(redact_env_values(cmd_parts))}")
+        stdin_text = prompt if self.PROMPT_ON_STDIN else None
+        if stdin_text is not None:
+            logger.info(f"Prompt on stdin ({len(stdin_text.encode())} bytes): {stdin_text}")
 
         last_error = None
 
@@ -439,7 +466,7 @@ class CLIBasedAgent(Agent):
             result = None
 
             try:
-                result = self._run_with_health_monitoring(cmd_parts, working_dir)
+                result = self._run_with_health_monitoring(cmd_parts, working_dir, stdin_text)
 
                 # Log if requested
                 if output_file:

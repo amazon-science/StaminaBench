@@ -31,6 +31,10 @@ class OpenCodeAgent(CLIBasedAgent):
     Event types: step_start, text, tool_use, step_finish, error.
     """
 
+    # `opencode run` appends its stdin to the message when stdin is not a terminal, so prompts can be longer than
+    # one command-line argument allows (128 KiB on Linux).
+    PROMPT_ON_STDIN = True
+
     def __init__(self, config: OpenCodeAgentConfig):
         super().__init__(config)
         self.config = config
@@ -39,10 +43,10 @@ class OpenCodeAgent(CLIBasedAgent):
     def _build_command(
         self, prompt: str, working_dir: str, resume_session: bool
     ) -> List[str]:
-        """Construct OpenCode CLI command.
+        """Construct OpenCode CLI command. The prompt goes on stdin (PROMPT_ON_STDIN).
 
-        First call: opencode run --format json "prompt"
-        Resume:     opencode run --format json --session <id> "prompt"
+        First call: opencode run --format json
+        Resume:     opencode run --format json --session <id>
         """
         cmd_parts = [
             self.config.opencode_command,
@@ -56,7 +60,6 @@ class OpenCodeAgent(CLIBasedAgent):
         if resume_session and self.session_id:
             cmd_parts.extend(["--session", self.session_id])
 
-        cmd_parts.append(prompt)
         return cmd_parts
 
     def _parse_response(self, result: subprocess.CompletedProcess) -> dict:

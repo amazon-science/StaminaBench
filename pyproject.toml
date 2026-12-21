@@ -17,8 +17,6 @@ dependencies = [
     "tabulate",
     "tqdm",
     "requests",
-    "litellm",
-    "openai",
     "strands-ai-functions",
     "strands-agents",
 ]
