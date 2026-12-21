@@ -56,8 +56,9 @@ class AmendDef(FeatureDef):
     def section(self, spec, p):
         other = ", such as `HELD`," if spec.has("holds") else ""
         if spec.ship == "COMPLETE":
-            ship = ("Under the shipping rule `COMPLETE`, an order that an amend leaves with a need of 0, no allocated "
-                    "unit and picked units ships them in the shipping step of that tick.")
+            ship = ("Under the shipping rule `COMPLETE`, when an amend leaves an order with a need of 0, no allocated "
+                    "unit and picked units, the shipping rule lets the order ship in the shipping step of that tick. "
+                    "The rules of other sections that can keep an order from shipping still apply to it.")
         else:
             ship = ("Under the shipping rule `PARTIAL`, an order ships its picked units in the shipping step as "
                     "usual, whatever amends it had.")
